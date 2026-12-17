@@ -1,0 +1,155 @@
+#include "fake_server.hpp"
+#include "harness.hpp"
+#include "xmla/chunking.hpp"
+#include "xmla/errors.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace xmla;
+using namespace xmla::chunking;
+
+static ChunkColumn Dax() {
+	return ParseChunkColumn("'Calendar'[Month Key]");
+}
+static ChunkColumn Mdx() {
+	return ParseChunkColumn("[Calendar].[Month Key]");
+}
+static bool Has(const std::string &text, const std::string &part) {
+	return text.find(part) != std::string::npos;
+}
+
+TEST_CASE("chunk_column: both shapes parse, anything else is refused") {
+	const ChunkColumn a = ParseChunkColumn("'Order Lines'[Qty]");
+	REQUIRE(a.language == Language::DAX);
+	REQUIRE_EQ(a.table, std::string("Order Lines"));
+	REQUIRE_EQ(a.column, std::string("Qty"));
+	REQUIRE_EQ(a.Reference(), std::string("'Order Lines'[Qty]"));
+	REQUIRE_EQ(ParseChunkColumn(" Shop[City] ").Reference(), std::string("'Shop'[City]"));
+	REQUIRE_EQ(ParseChunkColumn("'It''s'[A]]B]").Reference(), std::string("'It''s'[A]]B]"));
+	const ChunkColumn m = ParseChunkColumn("[Calendar].[Month Key]");
+	REQUIRE(m.language == Language::MDX);
+	REQUIRE_EQ(m.Reference(), std::string("[Calendar].[Month Key]"));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, ParseChunkColumn(""));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, ParseChunkColumn("Shop"));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, ParseChunkColumn("[Calendar]"));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, ParseChunkColumn("[A].[B].[C]"));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, ParseChunkColumn("Shop[City] = 1"));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, ParseChunkColumn("Shop[City]) , UPDATE"));
+}
+
+TEST_CASE("values render per language and kind, escaped") {
+	REQUIRE_EQ(RenderValues(Dax(), LiteralKind::TEXT, {"a", "say \"hi\""}), std::string("{\"a\", \"say \"\"hi\"\"\"}"));
+	REQUIRE_EQ(RenderValues(Dax(), LiteralKind::NUMBER, {"202601", "-1.5e3"}), std::string("{202601, -1.5e3}"));
+	REQUIRE_EQ(RenderValues(Dax(), LiteralKind::DATE, {"2026-03-01"}),
+			   std::string("{(DATE(2026, 3, 1) + TIME(0, 0, 0))}"));
+	REQUIRE_EQ(RenderValues(Dax(), LiteralKind::DATE, {"2026-03-01 13:05:09"}),
+			   std::string("{(DATE(2026, 3, 1) + TIME(13, 5, 9))}"));
+	REQUIRE_EQ(RenderValues(Mdx(), LiteralKind::TEXT, {"a", "b]c"}),
+			   std::string("{[Calendar].[Month Key].&[a], [Calendar].[Month Key].&[b]]c]}"));
+	REQUIRE_EQ(RenderValues(Mdx(), LiteralKind::DATE, {"2026-03-01"}),
+			   std::string("{[Calendar].[Month Key].&[2026-03-01T00:00:00]}"));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, RenderValues(Dax(), LiteralKind::NUMBER, {"1) , x"}));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, RenderValues(Dax(), LiteralKind::NUMBER, {""}));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, RenderValues(Dax(), LiteralKind::DATE, {"March"}));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, RenderValues(Mdx(), LiteralKind::DATE, {"2026-13-01"}));
+}
+
+TEST_CASE("values group in order, and the last group may be short") {
+	const auto g = GroupValues({"1", "2", "3", "4", "5"}, 2);
+	REQUIRE_EQ(g.size(), 3u);
+	REQUIRE_EQ(g[0].size(), 2u);
+	REQUIRE_EQ(g[2].size(), 1u);
+	REQUIRE_EQ(g[2][0], std::string("5"));
+	REQUIRE_EQ(GroupValues({}, 3).size(), 0u);
+	REQUIRE_EQ(GroupValues({"1", "2"}, 0).size(), 2u);
+}
+
+TEST_CASE("discovered values are sorted, de-duplicated, and cut by inclusive bounds") {
+	const std::vector<std::string> v = {"202603", "", "202601", "202602", "202601", "202604"};
+	REQUIRE(SortAndBound(v, "", "") == std::vector<std::string>({"202601", "202602", "202603", "202604"}));
+	REQUIRE(SortAndBound(v, "202602", "202603") == std::vector<std::string>({"202602", "202603"}));
+	REQUIRE(SortAndBound(v, "202603", "") == std::vector<std::string>({"202603", "202604"}));
+	REQUIRE(SortAndBound(v, "", "202512").empty());
+}
+
+TEST_CASE("a placeholder is replaced everywhere and nothing else changes") {
+	const std::string dax = BuildChunkStatement("EVALUATE FILTER(T, T[k] IN {{chunk}}) -- {{chunk}}", Dax(),
+												LiteralKind::NUMBER, {"1", "2"});
+	REQUIRE_EQ(dax, std::string("EVALUATE FILTER(T, T[k] IN {1, 2}) -- {1, 2}"));
+	const std::string mdx =
+		BuildChunkStatement("SELECT {} ON 0, {{chunk}} ON 1 FROM [Sales]", Mdx(), LiteralKind::TEXT, {"a"});
+	REQUIRE_EQ(mdx, std::string("SELECT {} ON 0, {[Calendar].[Month Key].&[a]} ON 1 FROM [Sales]"));
+}
+
+TEST_CASE("DAX: the table expression is wrapped, and what surrounds it stays put") {
+	const std::string plain = BuildChunkStatement("EVALUATE Shop", Dax(), LiteralKind::TEXT, {"a"});
+	REQUIRE_EQ(plain, std::string("EVALUATE CALCULATETABLE(\nShop\n, 'Calendar'[Month Key] IN {\"a\"}\n)\n"));
+
+	const std::string full = BuildChunkStatement(
+		"DEFINE MEASURE Shop[m] = 1\nEVALUATE SUMMARIZECOLUMNS(Shop[City], \"m\", [m]) ORDER BY Shop[City] START AT \"B\";",
+		Dax(), LiteralKind::NUMBER, {"7"});
+	REQUIRE(Has(full, "DEFINE MEASURE Shop[m] = 1\nEVALUATE CALCULATETABLE(\nSUMMARIZECOLUMNS(Shop[City], \"m\", [m])\n, "
+					  "'Calendar'[Month Key] IN {7}\n)\nORDER BY Shop[City] START AT \"B\";"));
+}
+
+TEST_CASE("DAX: keywords inside strings, names, comments and parentheses are not keywords") {
+	const std::string s = BuildChunkStatement(
+		"EVALUATE FILTER('order by'[evaluate], [Start] = \"EVALUATE x ORDER BY\") /* ORDER BY */ -- START AT\n", Dax(),
+		LiteralKind::TEXT, {"a"});
+	REQUIRE(Has(s, "CALCULATETABLE(\nFILTER('order by'[evaluate], [Start] = \"EVALUATE x ORDER BY\") /* ORDER BY */ "
+				   "-- START AT\n, 'Calendar'[Month Key] IN {\"a\"}\n)"));
+	const std::string nested =
+		BuildChunkStatement("EVALUATE TOPN(3, Shop, Shop[City]) ORDER BY Shop[City]", Dax(), LiteralKind::TEXT, {"a"});
+	REQUIRE(Has(nested, "\nTOPN(3, Shop, Shop[City])\n"));
+	REQUIRE(Has(nested, ")\nORDER BY Shop[City]"));
+}
+
+TEST_CASE("DAX: a statement that cannot be wrapped is refused, and says what to do") {
+	REQUIRE_THROWS_EXACTLY(ProtocolError,
+						   BuildChunkStatement("EVALUATE A EVALUATE B", Dax(), LiteralKind::TEXT, {"a"}));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, BuildChunkStatement("DEFINE VAR x = 1", Dax(), LiteralKind::TEXT, {"a"}));
+	try {
+		BuildChunkStatement("EVALUATE A EVALUATE B", Dax(), LiteralKind::TEXT, {"a"});
+		REQUIRE(false);
+	} catch (const ProtocolError &e) {
+		REQUIRE(Has(e.what(), "{{chunk}}"));
+	}
+}
+
+TEST_CASE("MDX: the cube is replaced by a subselect") {
+	const std::string set = "{[Calendar].[Month Key].&[a]}";
+	REQUIRE_EQ(BuildChunkStatement("SELECT {[Measures].[Units]} ON 0 FROM [Sales]", Mdx(), LiteralKind::TEXT, {"a"}),
+			   "SELECT {[Measures].[Units]} ON 0 FROM (SELECT " + set + " ON 0 FROM [Sales])");
+	REQUIRE_EQ(BuildChunkStatement("WITH MEMBER [Measures].[x] AS 'from' SELECT {[Measures].[x]} ON 0 FROM /* from */ "
+								   "[Sales] WHERE ([Shop].[City].&[Leeds])",
+								   Mdx(), LiteralKind::TEXT, {"a"}),
+			   "WITH MEMBER [Measures].[x] AS 'from' SELECT {[Measures].[x]} ON 0 FROM /* from */ (SELECT " + set +
+				   " ON 0 FROM [Sales]) WHERE ([Shop].[City].&[Leeds])");
+	REQUIRE_EQ(BuildChunkStatement("SELECT {} ON 0 FROM (SELECT {[Shop].[City].&[Leeds]} ON 0 FROM [Sales]) WHERE (x)",
+								   Mdx(), LiteralKind::TEXT, {"a"}),
+			   "SELECT {} ON 0 FROM (SELECT " + set +
+				   " ON 0 FROM (SELECT {[Shop].[City].&[Leeds]} ON 0 FROM [Sales])) WHERE (x)");
+	REQUIRE_EQ(BuildChunkStatement("SELECT {} ON 0 FROM Sales", Mdx(), LiteralKind::TEXT, {"a"}),
+			   "SELECT {} ON 0 FROM (SELECT " + set + " ON 0 FROM Sales)");
+	REQUIRE_THROWS_EXACTLY(ProtocolError, BuildChunkStatement("SELECT {} ON 0", Mdx(), LiteralKind::TEXT, {"a"}));
+}
+
+TEST_CASE("the column's language must be the statement's") {
+	REQUIRE_THROWS_EXACTLY(ProtocolError, BuildChunkStatement("EVALUATE Shop", Mdx(), LiteralKind::TEXT, {"a"}));
+	REQUIRE_THROWS_EXACTLY(ProtocolError,
+						   BuildChunkStatement("SELECT {} ON 0 FROM [Sales]", Dax(), LiteralKind::TEXT, {"a"}));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, LanguageOf("UPDATE CUBE"));
+	REQUIRE(LanguageOf("  -- note\n evaluate T") == Language::DAX);
+	REQUIRE(LanguageOf("WITH SET x AS {} SELECT x ON 0 FROM [c]") == Language::MDX);
+}
+
+TEST_CASE("a chunk is described by its position and its first and last value") {
+	REQUIRE_EQ(DescribeChunk(1, 9, {"202601"}), std::string("chunk 2 of 9 (202601)"));
+	REQUIRE_EQ(DescribeChunk(0, 3, {"a", "b", "c"}), std::string("chunk 1 of 3 (a .. c)"));
+}
+
+TEST_CASE("discovery asks for the column's values") {
+	REQUIRE_EQ(DiscoveryStatement(Dax()), std::string("EVALUATE VALUES('Calendar'[Month Key])"));
+}

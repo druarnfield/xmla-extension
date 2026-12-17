@@ -142,6 +142,7 @@ set(XMLA_PROTOCOL_SOURCES
     src/xmla/dime.cpp
     src/xmla/transport.cpp
     src/xmla/sealing.cpp
+    src/xmla/chunking.cpp
     src/xmla/rowset.cpp
     src/xmla/envelopes.cpp
     src/xmla/redact.cpp
