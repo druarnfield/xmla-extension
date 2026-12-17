@@ -48,8 +48,13 @@ SocketChannel::SocketChannel(const std::string &host, uint16_t port, double time
 	// The deadline is shared across addresses rather than restarted for each, so
 	// a name resolving to several unreachable addresses still returns within the
 	// caller's timeout instead of a multiple of it.
+	//
+	// And it is capped separately from the read timeout. That one has to cover a
+	// server computing a slow query; an unreachable port should not take as long
+	// to report as a slow query is allowed to run.
+	const double connect_seconds = timeout_seconds < CONNECT_CAP_SECONDS ? timeout_seconds : CONNECT_CAP_SECONDS;
 	const auto deadline =
-		std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_seconds * 1000.0));
+		std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(connect_seconds * 1000.0));
 
 	for (struct addrinfo *ai = result; ai != nullptr; ai = ai->ai_next) {
 		const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);

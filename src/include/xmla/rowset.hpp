@@ -248,6 +248,12 @@ private:
 //! default `...:rowset` namespace needs no special handling.
 Rowset ParseRowset(const std::string &text);
 
+//! What a response looks like, with no value in it: everything before the first
+//! <row> (the envelope and any schema block), then that row's tags - names and
+//! attributes - with their text removed. For diagnostics; see XMLA_DEBUG_SHAPE.
+//! Each part is cut at 256 KiB.
+std::string DescribeResponseShape(const std::string &text);
+
 //! Return the SOAP fault carried by a response, if any.
 Fault FindFault(const std::string &text);
 

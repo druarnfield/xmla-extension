@@ -38,6 +38,8 @@ struct XmlaConnectionParams {
 	std::string instance;
 	bool use_port = false;
 	double timeout_seconds = xmla::DEFAULT_TIMEOUT_SECONDS;
+	//! Ceiling on one response, in bytes. Set with `max_response_mb=`.
+	size_t max_message_bytes = xmla::DEFAULT_MAX_MESSAGE_BYTES;
 	//! Name of a DuckDB secret to draw the credential from, if any.
 	std::string secret_name;
 

@@ -546,3 +546,22 @@ TEST_CASE("a document far larger than one parser slice parses to the same rows")
 	REQUIRE_EQ(out.Row(rows - 1).At("[Dim].[Code]"), std::to_string(rows - 1));
 	REQUIRE_EQ(out.Row(rows - 1).At("Late"), std::string("only here"));
 }
+
+TEST_CASE("the shape of a response keeps names and attributes and drops every value") {
+	const std::string xml =
+		"<Envelope><Body><root xmlns=\"urn:schemas-microsoft-com:xml-analysis:rowset\">"
+		"<xsd:schema><xsd:element name=\"Amount\" type=\"xsd:double\"/></xsd:schema>"
+		"<row><Code>SECRET-1</Code><Amount xsi:type=\"xsd:double\">1.5E3</Amount><Empty/></row>"
+		"<row><Code>SECRET-2</Code></row></root></Body></Envelope>";
+	const std::string shape = DescribeResponseShape(xml);
+	REQUIRE(shape.find("type=\"xsd:double\"/></xsd:schema>") != std::string::npos);
+	REQUIRE(shape.find("<row><Code>#</Code><Amount xsi:type=\"xsd:double\">#</Amount><Empty/></row>") !=
+			std::string::npos);
+	REQUIRE(shape.find("SECRET") == std::string::npos);
+	REQUIRE(shape.find("1.5E3") == std::string::npos);
+}
+
+TEST_CASE("the shape of a response with no row says so, and <rowset is not a row") {
+	const std::string shape = DescribeResponseShape("<root><rowset/><other>text</other></root>");
+	REQUIRE(shape.find("[no row in this response]") != std::string::npos);
+}

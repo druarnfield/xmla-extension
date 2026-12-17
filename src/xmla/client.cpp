@@ -7,6 +7,8 @@
 #include "xmla/sealing.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 namespace xmla {
 
@@ -82,6 +84,9 @@ void ConnectionTarget::Validate() const {
 	if (timeout_seconds <= 0) {
 		throw ConnectionError("timeout must be positive; unbounded waits are not offered");
 	}
+	if (max_message_bytes == 0) {
+		throw ConnectionError("the response size limit must be positive");
+	}
 }
 
 Session::~Session() {
@@ -118,7 +123,7 @@ void Session::Open(std::shared_ptr<Channel> channel, std::unique_ptr<GssContext>
 		if (!chan) {
 			chan = std::make_shared<SocketChannel>(target_.host, target_.port, target_.timeout_seconds);
 		}
-		stream_.reset(new MessageStream(chan));
+		stream_.reset(new MessageStream(chan, target_.max_message_bytes));
 		state_ = State::NEGOTIATED;
 
 		std::unique_ptr<GssContext> ctx = std::move(context);
@@ -203,6 +208,22 @@ Rowset Session::RoundtripRowset(const std::string &payload) {
 		throw ProtocolError(
 			"the unsealed response is not an XMLA envelope; the security "
 			"context or the frame layout is wrong");
+	}
+
+	// XMLA_DEBUG_SHAPE=<file>: append what this response LOOKS like - the
+	// envelope, the schema block, and the first row's tags with every value
+	// removed. Names only, never values (constitution I). It exists to answer
+	// "what does this server send before and around the rows" without a packet
+	// capture, which sealing makes useless anyway.
+	if (const char *shape_path = std::getenv("XMLA_DEBUG_SHAPE")) {
+		if (*shape_path) {
+			if (FILE *out = std::fopen(shape_path, "a")) {
+				const std::string shape = DescribeResponseShape(text);
+				std::fwrite(shape.data(), 1, shape.size(), out);
+				std::fputs("\n\n", out);
+				std::fclose(out);
+			}
+		}
 	}
 
 	Rowset rows = ParseRowset(text);

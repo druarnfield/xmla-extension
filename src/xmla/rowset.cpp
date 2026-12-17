@@ -332,7 +332,7 @@ Rowset::RowView Rowset::Row(size_t i) const {
 void Rowset::AppendRow(std::vector<Cell> &&row) {
 	if (cells.size() + row.size() > UINT32_MAX) {
 		// row_starts is uint32 to halve its footprint. MessageStream caps an
-		// unparsed message at 64 MiB, and a cell costs more than one byte, so
+		// unparsed message (1 GiB by default), and a cell costs more than one byte, so
 		// this is unreachable through the transport - which is exactly why it is
 		// checked rather than assumed.
 		throw ProtocolError("rowset exceeds the addressable number of cells");
@@ -521,6 +521,55 @@ Rowset ParseRowset(const std::string &text) {
 	// AFTER the rows: a column that is null in every row until the last is not
 	// in the union until that row has been seen.
 	out.columns = parser.columns();
+	return out;
+}
+
+std::string DescribeResponseShape(const std::string &text) {
+	static const size_t PART_LIMIT = 256 * 1024;
+	// "<row>" or "<row ...>", but not "<rowset" or any other name starting so.
+	size_t row = std::string::npos;
+	for (size_t at = text.find("<row"); at != std::string::npos; at = text.find("<row", at + 4)) {
+		const char next = at + 4 < text.size() ? text[at + 4] : '\0';
+		if (next == '>' || next == '/' || XmlSpace(next)) {
+			row = at;
+			break;
+		}
+	}
+	const size_t head_end = row == std::string::npos ? text.size() : row;
+	std::string out = text.substr(0, head_end < PART_LIMIT ? head_end : PART_LIMIT);
+	if (head_end > PART_LIMIT) {
+		out += "\n[cut: the part before the first row is " + std::to_string(head_end) + " bytes]";
+	}
+	if (row == std::string::npos) {
+		out += "\n[no row in this response]";
+		return out;
+	}
+	out += "\n[first row, values removed]\n";
+	size_t end = text.find("</row>", row);
+	end = end == std::string::npos ? text.size() : end + 6;
+	if (end - row > PART_LIMIT) {
+		end = row + PART_LIMIT;
+	}
+	// Tags are copied; anything between them that is not whitespace becomes one
+	// marker, so a value's length is not disclosed either.
+	bool in_tag = false;
+	bool marked = false;
+	for (size_t i = row; i < end; i++) {
+		const char c = text[i];
+		if (c == '<') {
+			in_tag = true;
+			marked = false;
+		}
+		if (in_tag) {
+			out.push_back(c);
+			if (c == '>') {
+				in_tag = false;
+			}
+		} else if (!XmlSpace(c) && !marked) {
+			out += "#";
+			marked = true;
+		}
+	}
 	return out;
 }
 

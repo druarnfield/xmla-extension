@@ -21,7 +21,19 @@
 
 namespace xmla {
 
-static const double DEFAULT_TIMEOUT_SECONDS = 30.0;
+//! How long to wait for the server to send anything, per read.
+//!
+//! This bounds the SILENCE between a request and the first byte of its answer,
+//! which for an OLAP query is the time the server spends computing it. 30 s was
+//! the first value and it failed any query slower than that; ten minutes is
+//! still a bound, and `timeout=` overrides it either way.
+static const double DEFAULT_TIMEOUT_SECONDS = 600.0;
+
+//! Ceiling on one response. A whole-message read holds the response several
+//! times over while it is unsealed and parsed, so this is a memory bound and
+//! `max_response_mb=` moves it. 64 MiB was the first value and it refused
+//! results a client is routinely asked for.
+static const size_t DEFAULT_MAX_MESSAGE_BYTES = static_cast<size_t>(1024) * 1024 * 1024;
 
 //! Where to connect. NO DEFAULT PORT: a default invites guessing between a
 //! default instance's well-known port and a named instance's pinned one, and
@@ -30,6 +42,7 @@ struct ConnectionTarget {
 	std::string host;
 	uint16_t port = 0;
 	double timeout_seconds = DEFAULT_TIMEOUT_SECONDS;
+	size_t max_message_bytes = DEFAULT_MAX_MESSAGE_BYTES;
 
 	void Validate() const;
 };

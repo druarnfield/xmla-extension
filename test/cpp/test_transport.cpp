@@ -132,3 +132,24 @@ TEST_CASE("a message of many records read in small pieces arrives whole, and so 
 	REQUIRE_EQ(second_payload.size(), static_cast<size_t>(1000 + 1001 + 1002));
 	REQUIRE_EQ(second_payload[0], static_cast<uint8_t>('x'));
 }
+
+TEST_CASE("the size limit applies to a message spread over many small records") {
+	// No single record is near the limit, so the read buffer never is either;
+	// the bound has to be on what has been decoded so far.
+	Bytes wire;
+	for (size_t i = 0; i < 10; i++) {
+		dime::Record r;
+		r.data = Bytes(1000, static_cast<uint8_t>('z'));
+		r.mb = (i == 0);
+		r.me = (i == 9);
+		const Bytes e = r.Encode();
+		wire.insert(wire.end(), e.begin(), e.end());
+	}
+	auto small = std::make_shared<BytesChannel>(wire);
+	MessageStream refused(small, 4000);
+	REQUIRE_THROWS_EXACTLY(ProtocolError, refused.ReceiveMessage());
+
+	auto roomy = std::make_shared<BytesChannel>(wire);
+	MessageStream accepted(roomy, 20000);
+	REQUIRE_EQ(accepted.ReceiveMessage().size(), static_cast<size_t>(10000));
+}

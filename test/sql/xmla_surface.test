@@ -441,3 +441,25 @@ statement error
 SELECT * FROM xmla_discover('host=example.invalid port=2383 timeout=5', 'DBSCHEMA_CATALOGS');
 ----
 could not resolve the instance address
+
+# max_response_mb is bounded both ways too, and a legitimate value gets as far
+# as the network.
+statement error
+SELECT * FROM xmla_discover('host=example.invalid port=2383 max_response_mb=0', 'DBSCHEMA_CATALOGS');
+----
+max_response_mb must be a whole number of megabytes
+
+statement error
+SELECT * FROM xmla_discover('host=example.invalid port=2383 max_response_mb=-1', 'DBSCHEMA_CATALOGS');
+----
+max_response_mb must be a whole number of megabytes
+
+statement error
+SELECT * FROM xmla_discover('host=example.invalid port=2383 max_response_mb=99999999', 'DBSCHEMA_CATALOGS');
+----
+max_response_mb must be a whole number of megabytes
+
+statement error
+SELECT * FROM xmla_discover('host=example.invalid port=2383 max_response_mb=2048', 'DBSCHEMA_CATALOGS');
+----
+could not resolve the instance address

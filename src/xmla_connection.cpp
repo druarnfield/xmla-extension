@@ -47,6 +47,22 @@ double ParseTimeout(const std::string &value) {
 	return parsed;
 }
 
+//! Megabytes, bounded both ways for the same reason the timeout is: the value
+//! is multiplied into a size_t, and a response is held several times over while
+//! it is read, so "unlimited" is not offered. 64 GiB is far past any machine
+//! this runs on and far inside size_t.
+static const unsigned long kMaxResponseMb = 65536;
+
+size_t ParseMaxResponseMb(const std::string &value) {
+	char *end = nullptr;
+	const unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
+	if (value.empty() || value[0] == '-' || (end && *end != '\0') || parsed < 1 || parsed > kMaxResponseMb) {
+		throw BinderException("xmla: max_response_mb must be a whole number of megabytes in 1..%d",
+							  static_cast<int>(kMaxResponseMb));
+	}
+	return static_cast<size_t>(parsed) * 1024 * 1024;
+}
+
 //! Refuse an unrecognised boolean rather than reading it as false.
 //!
 //! `use_port` selects between two different SPNs, so `use_port=yes` or
@@ -109,6 +125,8 @@ XmlaConnectionParams XmlaConnectionParams::FromString(const std::string &connect
 			params.use_port = ParseBool("use_port", value);
 		} else if (key == "timeout") {
 			params.timeout_seconds = ParseTimeout(value);
+		} else if (key == "max_response_mb") {
+			params.max_message_bytes = ParseMaxResponseMb(value);
 		} else if (key == "secret") {
 			params.secret_name = value;
 		} else if (key == "password") {
@@ -124,7 +142,7 @@ XmlaConnectionParams XmlaConnectionParams::FromString(const std::string &connect
 			// instead — the caller asked for something and got something else.
 			throw BinderException(
 				"xmla: unknown connection option '%s'. Known: host, port, "
-				"mechanism, user, catalog, spn, instance, use_port, timeout, secret",
+				"mechanism, user, catalog, spn, instance, use_port, timeout, max_response_mb, secret",
 				key);
 		}
 	}
@@ -227,6 +245,7 @@ xmla::ConnectionTarget XmlaConnectionParams::Target() const {
 	target.host = host;
 	target.port = port;
 	target.timeout_seconds = timeout_seconds;
+	target.max_message_bytes = max_message_bytes;
 	return target;
 }
 

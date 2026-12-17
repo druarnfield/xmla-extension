@@ -17,7 +17,8 @@ something the caller did not ask for.
 | `spn` | derived | full SPN override, `<service>/<host>` |
 | `instance` | — | named instance, for SPN composition |
 | `use_port` | `false` | append `:<port>` to the SPN, as `DsMakeSpn` does |
-| `timeout` | `30` | seconds; positive and at most `86400` |
+| `timeout` | `600` | seconds to wait for the server to send anything, per read; positive and at most `86400`. Connecting is bounded by the smaller of this and 30 |
+| `max_response_mb` | `1024` | largest single response accepted, in megabytes; `1` to `65536`. A response is held several times over while it is read, so this is a memory bound |
 
 `password` is **rejected** in a connection string. That string reaches the query
 log and the query plan; use a secret.

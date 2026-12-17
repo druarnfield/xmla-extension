@@ -20,6 +20,11 @@ namespace xmla {
 using Bytes = std::vector<uint8_t>;
 
 //! A bidirectional byte stream. The seam that makes everything above testable.
+//! Opening the TCP connection gets its own, shorter bound than a read. A wrong
+//! port or a firewall that drops packets should be reported in seconds, however
+//! long a query is allowed to run.
+static const double CONNECT_CAP_SECONDS = 30.0;
+
 class Channel {
 public:
 	virtual ~Channel() = default;
@@ -33,6 +38,8 @@ public:
 //! A real TCP socket, with a deadline on every wait (FR-025).
 class SocketChannel : public Channel {
 public:
+	//! `timeout_seconds` bounds each send and receive. Connecting is bounded by
+	//! the smaller of it and CONNECT_CAP_SECONDS.
 	SocketChannel(const std::string &host, uint16_t port, double timeout_seconds);
 	~SocketChannel() override;
 
