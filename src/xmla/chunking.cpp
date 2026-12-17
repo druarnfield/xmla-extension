@@ -493,162 +493,397 @@ std::string DescribeChunk(const std::vector<std::string> &values) {
 	return "chunk " + values.front() + " .. " + values.back() + " (" + std::to_string(values.size()) + " values)";
 }
 
+// ---------------------------------------------------------------------------
+// RunLog
+// ---------------------------------------------------------------------------
+
 namespace {
-
-//! A run of values, by position in the flat list. Splitting a range gives two
-//! with different starts, so a start identifies a result and orders it.
-struct Range {
-	size_t begin;
-	size_t end;
-};
-
-struct Shared {
-	std::mutex mutex;
-	std::condition_variable wake;
-	std::deque<Range> queue;
-	size_t active = 0;
-	bool stop = false;
-	std::exception_ptr error;
-	std::map<size_t, Rowset> results;
-	//! Logins are made one at a time: the security library underneath has
-	//! never been asked to run several at once.
-	std::mutex open_mutex;
-};
-
+std::mutex &RegistryMutex() {
+	static std::mutex mutex;
+	return mutex;
+}
+std::deque<std::pair<std::string, std::shared_ptr<RunLog>>> &Registry() {
+	static std::deque<std::pair<std::string, std::shared_ptr<RunLog>>> registry;
+	return registry;
+}
 }  // namespace
+
+std::shared_ptr<RunLog> RunLog::Create(const std::string &run_id) {
+	auto log = std::make_shared<RunLog>();
+	if (run_id.empty()) {
+		return log;
+	}
+	std::lock_guard<std::mutex> lock(RegistryMutex());
+	auto &registry = Registry();
+	for (auto it = registry.begin(); it != registry.end(); ++it) {
+		if (it->first == run_id) {
+			registry.erase(it);
+			break;
+		}
+	}
+	registry.emplace_back(run_id, log);
+	while (registry.size() > KEPT_RUNS) {
+		registry.pop_front();
+	}
+	return log;
+}
+
+std::shared_ptr<RunLog> RunLog::Find(const std::string &run_id) {
+	std::lock_guard<std::mutex> lock(RegistryMutex());
+	for (const auto &entry : Registry()) {
+		if (entry.first == run_id) {
+			return entry.second;
+		}
+	}
+	return nullptr;
+}
+
+size_t RunLog::Add(const std::vector<std::string> &values, const std::string &status) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	ChunkLogEntry entry;
+	entry.values = values;
+	entry.status = status;
+	entries_.push_back(entry);
+	return entries_.size() - 1;
+}
+
+void RunLog::Update(size_t index, const std::function<void(ChunkLogEntry &)> &change) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (index < entries_.size()) {
+		change(entries_[index]);
+	}
+}
+
+std::vector<ChunkLogEntry> RunLog::Snapshot() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return entries_;
+}
+
+// ---------------------------------------------------------------------------
+// ChunkRunner
+// ---------------------------------------------------------------------------
+
+ChunkRunner::ChunkRunner(std::unique_ptr<Session> first, std::string statement, std::string catalog,
+						 ChunkColumn column, LiteralKind kind, const std::vector<std::vector<std::string>> &groups,
+						 ChunkRun run)
+	: statement_(std::move(statement)), catalog_(std::move(catalog)), column_(std::move(column)), kind_(kind),
+	  run_(std::move(run)), first_(std::move(first)), abort_(std::make_shared<std::atomic<bool>>(false)),
+	  stopping_(false), done_values_(0) {
+	log_ = RunLog::Create(run_.run_id);
+	for (const auto &group : groups) {
+		if (group.empty()) {
+			continue;
+		}
+		Range range;
+		range.begin = values_.size();
+		values_.insert(values_.end(), group.begin(), group.end());
+		range.end = values_.size();
+		range.log_index = log_->Add(group, "queued");
+		queue_.push_back(range);
+	}
+	cap_ = run_.parallel > 1 ? run_.parallel : 1;
+	if (first_) {
+		first_->SetAbortFlag(abort_);
+	}
+}
+
+ChunkRunner::~ChunkRunner() {
+	Stop();
+	for (auto &thread : threads_) {
+		if (thread.joinable()) {
+			thread.join();
+		}
+	}
+}
+
+void ChunkRunner::Stop() {
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		stop_ = true;
+	}
+	stopping_.store(true);
+	abort_->store(true);
+	wake_.notify_all();
+}
+
+double ChunkRunner::Progress() const {
+	return values_.empty() ? 1.0 : static_cast<double>(done_values_.load()) / static_cast<double>(values_.size());
+}
+
+std::unique_ptr<Session> ChunkRunner::ReleaseFirstSession() {
+	return std::move(first_);
+}
+
+void ChunkRunner::Reopen(std::unique_ptr<Session> &mine) {
+	std::lock_guard<std::mutex> lock(open_mutex_);
+	mine.reset();
+	mine = run_.reopen();
+	mine->SetAbortFlag(abort_);
+}
+
+void ChunkRunner::RunRange(std::unique_ptr<Session> &mine, const Range &range) {
+	if (run_.before_chunk) {
+		run_.before_chunk();
+	}
+	const std::vector<std::string> part(values_.begin() + static_cast<std::ptrdiff_t>(range.begin),
+										values_.begin() + static_cast<std::ptrdiff_t>(range.end));
+	const std::string query = BuildChunkStatement(statement_, column_, kind_, part);
+	log_->Update(range.log_index, [](ChunkLogEntry &entry) { entry.status = "running"; });
+
+	bool retried = false;
+	for (;;) {
+		const auto started = std::chrono::steady_clock::now();
+		const auto seconds = [&]() {
+			return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+		};
+		// Record the failure; then either carry on with the other chunks or end
+		// the run, as the caller chose.
+		const auto fail = [&](const XmlaError &error, const std::string &what) {
+			const double took = seconds();
+			char suffix[48];
+			std::snprintf(suffix, sizeof(suffix), " after %.0f s", took);
+			const std::string prefix = DescribeChunk(part) + " " + what + suffix;
+			const std::string text = prefix + ": " + error.what();
+			log_->Update(range.log_index, [&](ChunkLogEntry &entry) {
+				entry.status = "failed";
+				entry.seconds = took;
+				entry.error = text;
+			});
+			if (run_.skip_failed) {
+				done_values_ += part.size();
+				return;
+			}
+			RethrowWithPrefix(error, prefix);
+		};
+		try {
+			if (!mine) {
+				Reopen(mine);
+			}
+			if (run_.cancel_on_timeout && mine->session_id().empty()) {
+				// A session has no id until its first answer, and a query that is
+				// stopped at the limit never answers. Get the id first, with the
+				// smallest request there is, so there is something to cancel.
+				std::map<std::string, std::string> one;
+				one["PropertyName"] = "ProviderName";
+				mine->SetQueryTimeout(0);
+				mine->Discover("DISCOVER_PROPERTIES", one);
+			}
+			mine->SetQueryTimeout(run_.timeout_after_seconds);
+			Rowset rows = mine->Execute(query, catalog_);
+			const double took = seconds();
+			const uint64_t count = rows.size();
+			log_->Update(range.log_index, [&](ChunkLogEntry &entry) {
+				entry.status = "done";
+				entry.seconds = took;
+				entry.rows = count;
+			});
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				results_.emplace_back(range.begin, std::move(rows));
+			}
+			done_values_ += part.size();
+			return;
+		} catch (const TimeoutError &error) {
+			if (stopping_.load()) {
+				throw;
+			}
+			// The connection is closed, which should end the query. Say so to the
+			// server as well, from a new session, when there is a way to get one.
+			const std::string stopped_id = mine ? mine->session_id() : std::string();
+			std::string cancel;
+			bool have_session = false;
+			const bool want_cancel = run_.cancel_on_timeout && !stopped_id.empty();
+			if (run_.reopen && (want_cancel || part.size() > 1)) {
+				try {
+					Reopen(mine);
+					have_session = true;
+				} catch (const XmlaError &) {
+					mine.reset();
+				}
+			} else {
+				// Nothing needs a session right now; the next chunk opens one.
+				mine.reset();
+			}
+			if (have_session && want_cancel) {
+				try {
+					mine->SetQueryTimeout(0);
+					mine->CancelSession(stopped_id);
+					cancel = "acknowledged";
+				} catch (const XmlaError &refused) {
+					cancel = std::string("refused: ") + refused.what();
+					if (mine->state() != State::AUTHENTICATED) {
+						mine.reset();
+					}
+				}
+				log_->Update(range.log_index, [&](ChunkLogEntry &entry) { entry.cancel = cancel; });
+			}
+			if (part.size() > 1 && run_.reopen) {
+				// Several values: try again as two smaller chunks.
+				const size_t mid = range.begin + part.size() / 2;
+				const double took = seconds();
+				log_->Update(range.log_index, [&](ChunkLogEntry &entry) {
+					entry.status = "split";
+					entry.seconds = took;
+				});
+				Range left;
+				left.begin = range.begin;
+				left.end = mid;
+				left.log_index = log_->Add(
+					std::vector<std::string>(part.begin(), part.begin() + static_cast<std::ptrdiff_t>(mid - range.begin)),
+					"queued");
+				Range right;
+				right.begin = mid;
+				right.end = range.end;
+				right.log_index = log_->Add(
+					std::vector<std::string>(part.begin() + static_cast<std::ptrdiff_t>(mid - range.begin), part.end()),
+					"queued");
+				std::lock_guard<std::mutex> lock(mutex_);
+				queue_.push_front(right);
+				queue_.push_front(left);
+				return;
+			}
+			fail(error, "was stopped at the time limit");
+			return;
+		} catch (const XmlaError &error) {
+			if (stopping_.load()) {
+				throw;
+			}
+			const bool dropped = dynamic_cast<const ConnectionError *>(&error) != nullptr;
+			const bool timed_out = run_.no_retry_after_seconds > 0 && seconds() >= run_.no_retry_after_seconds;
+			if (dropped && !retried && !timed_out && run_.reopen) {
+				retried = true;
+				try {
+					Reopen(mine);
+					continue;
+				} catch (const XmlaError &) {
+					// Report the failure that started this, not the reconnect's.
+					mine.reset();
+				}
+			}
+			if (dropped) {
+				// Whatever state it is in, this session is not to be used again.
+				mine.reset();
+			}
+			fail(error, "failed");
+			return;
+		}
+	}
+}
+
+void ChunkRunner::Work(std::unique_ptr<Session> &mine, bool until_result) {
+	for (;;) {
+		Range range;
+		{
+			std::unique_lock<std::mutex> lock(mutex_);
+			wake_.wait(lock, [&]() {
+				return stop_ || (until_result && !results_.empty()) || (!queue_.empty() && results_.size() < cap_) ||
+					   (queue_.empty() && active_ == 0);
+			});
+			if (stop_ || (until_result && !results_.empty()) || queue_.empty()) {
+				return;
+			}
+			range = queue_.front();
+			queue_.pop_front();
+			active_++;
+		}
+		try {
+			RunRange(mine, range);
+		} catch (...) {
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				if (!error_) {
+					error_ = std::current_exception();
+				}
+				stop_ = true;
+			}
+			// End the other workers' waits now, not at their time limits.
+			stopping_.store(true);
+			abort_->store(true);
+		}
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			active_--;
+		}
+		wake_.notify_all();
+	}
+}
+
+void ChunkRunner::Prime() {
+	Work(first_, /*until_result=*/true);
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (error_) {
+		std::rethrow_exception(error_);
+	}
+}
+
+void ChunkRunner::Start() {
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (started_) {
+		return;
+	}
+	started_ = true;
+	size_t count = 0;
+	if (!queue_.empty() && !stop_) {
+		count = run_.reopen ? std::min(cap_, queue_.size()) : 1;
+	}
+	workers_ = count;
+	for (size_t i = 0; i < count; i++) {
+		const bool use_first = i == 0;
+		threads_.emplace_back([this, use_first]() {
+			std::unique_ptr<Session> own;
+			Work(use_first ? first_ : own, /*until_result=*/false);
+			{
+				std::lock_guard<std::mutex> inner(mutex_);
+				workers_--;
+			}
+			wake_.notify_all();
+		});
+	}
+}
+
+bool ChunkRunner::Next(Rowset &out, size_t *position, const std::function<void()> &poll) {
+	std::unique_lock<std::mutex> lock(mutex_);
+	for (;;) {
+		if (!results_.empty()) {
+			if (position) {
+				*position = results_.front().first;
+			}
+			out = std::move(results_.front().second);
+			results_.pop_front();
+			lock.unlock();
+			wake_.notify_all();
+			return true;
+		}
+		if (error_) {
+			std::rethrow_exception(error_);
+		}
+		if (!started_ || workers_ == 0) {
+			return false;
+		}
+		wake_.wait_for(lock, std::chrono::milliseconds(200));
+		if (poll) {
+			lock.unlock();
+			poll();
+			lock.lock();
+		}
+	}
+}
 
 Rowset ExecuteChunked(std::unique_ptr<Session> &session, const std::string &statement, const std::string &catalog,
 					  const ChunkColumn &column, LiteralKind kind,
 					  const std::vector<std::vector<std::string>> &groups, const ChunkRun &run) {
-	std::vector<std::string> values;
-	Shared shared;
-	for (const auto &group : groups) {
-		Range range;
-		range.begin = values.size();
-		values.insert(values.end(), group.begin(), group.end());
-		range.end = values.size();
-		if (range.end > range.begin) {
-			shared.queue.push_back(range);
-		}
+	ChunkRunner runner(std::move(session), statement, catalog, column, kind, groups, run);
+	runner.Start();
+	std::map<size_t, Rowset> ordered;
+	Rowset rows;
+	size_t position = 0;
+	while (runner.Next(rows, &position, nullptr)) {
+		ordered[position] = std::move(rows);
+		rows = Rowset();
 	}
-
-	// Run one range on `mine`, leaving its rows in shared.results - or, when it
-	// ran out of time and holds more than one value, its two halves on the queue.
-	const auto run_range = [&](std::unique_ptr<Session> &mine, const Range &range) {
-		if (run.before_chunk) {
-			run.before_chunk();
-		}
-		const std::vector<std::string> part(values.begin() + static_cast<std::ptrdiff_t>(range.begin),
-											values.begin() + static_cast<std::ptrdiff_t>(range.end));
-		const std::string query = BuildChunkStatement(statement, column, kind, part);
-		const auto reopen = [&]() {
-			std::lock_guard<std::mutex> lock(shared.open_mutex);
-			mine.reset();
-			mine = run.reopen();
-		};
-		bool retried = false;
-		for (;;) {
-			const auto started = std::chrono::steady_clock::now();
-			const auto seconds = [&]() {
-				return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-			};
-			const auto fail = [&](const XmlaError &error, const std::string &what) {
-				char took[48];
-				std::snprintf(took, sizeof(took), " after %.0f s", seconds());
-				RethrowWithPrefix(error, DescribeChunk(part) + " " + what + took);
-			};
-			try {
-				if (!mine) {
-					reopen();
-				}
-				mine->SetQueryTimeout(run.timeout_after_seconds);
-				Rowset rows = mine->Execute(query, catalog);
-				std::lock_guard<std::mutex> lock(shared.mutex);
-				shared.results[range.begin] = std::move(rows);
-				return;
-			} catch (const TimeoutError &error) {
-				// The connection is gone. With a way to get another, a range of
-				// several values is tried again as two smaller ones.
-				if (part.size() > 1 && run.reopen) {
-					const size_t mid = range.begin + part.size() / 2;
-					mine.reset();
-					std::lock_guard<std::mutex> lock(shared.mutex);
-					shared.queue.push_front(Range {mid, range.end});
-					shared.queue.push_front(Range {range.begin, mid});
-					return;
-				}
-				fail(error, "was stopped at the time limit");
-			} catch (const XmlaError &error) {
-				const bool dropped = dynamic_cast<const ConnectionError *>(&error) != nullptr;
-				const bool timed_out = run.no_retry_after_seconds > 0 && seconds() >= run.no_retry_after_seconds;
-				if (dropped && !retried && !timed_out && run.reopen) {
-					retried = true;
-					try {
-						reopen();
-						continue;
-					} catch (const XmlaError &) {
-						// Report the failure that started this, not the reconnect's.
-					}
-				}
-				fail(error, "failed");
-			}
-		}
-	};
-
-	// Take ranges until none are left and nobody is still working on one that
-	// might split.
-	const auto work = [&](std::unique_ptr<Session> &mine) {
-		for (;;) {
-			Range range;
-			{
-				std::unique_lock<std::mutex> lock(shared.mutex);
-				shared.wake.wait(lock,
-								 [&]() { return shared.stop || !shared.queue.empty() || shared.active == 0; });
-				if (shared.stop || shared.queue.empty()) {
-					return;
-				}
-				range = shared.queue.front();
-				shared.queue.pop_front();
-				shared.active++;
-			}
-			try {
-				run_range(mine, range);
-			} catch (...) {
-				std::lock_guard<std::mutex> lock(shared.mutex);
-				if (!shared.error) {
-					shared.error = std::current_exception();
-				}
-				shared.stop = true;
-			}
-			{
-				std::lock_guard<std::mutex> lock(shared.mutex);
-				shared.active--;
-			}
-			shared.wake.notify_all();
-		}
-	};
-
-	size_t extra = 0;
-	if (run.parallel > 1 && run.reopen && shared.queue.size() > 1) {
-		extra = std::min(run.parallel, shared.queue.size()) - 1;
-	}
-	std::vector<std::thread> threads;
-	for (size_t i = 0; i < extra; i++) {
-		threads.emplace_back([&work]() {
-			std::unique_ptr<Session> own;
-			work(own);
-		});
-	}
-	work(session);
-	for (auto &thread : threads) {
-		thread.join();
-	}
-	if (shared.error) {
-		std::rethrow_exception(shared.error);
-	}
-
+	session = runner.ReleaseFirstSession();
 	Rowset all;
-	for (auto &entry : shared.results) {
+	for (auto &entry : ordered) {
 		AppendRowset(all, std::move(entry.second));
 	}
 	return all;

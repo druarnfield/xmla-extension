@@ -75,6 +75,12 @@ std::string Execute(const std::string &statement, const std::string &catalog, co
 //! the server, which is the only control that cannot be reasoned around.
 void RejectIfMutating(const std::string &statement);
 
+//! Ask the server to stop whatever another session of the same account is
+//! running. `target_session_id` is that session's id as the server issued it;
+//! anything that is not a plain id is refused with ProtocolError. This is the
+//! one command this extension sends that is not a query, and it only ends work.
+std::string Cancel(const std::string &target_session_id, const std::string &session_id);
+
 //! Escape text for an XML text node or attribute value.
 std::string XmlEscape(const std::string &in);
 

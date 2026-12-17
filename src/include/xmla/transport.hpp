@@ -10,6 +10,7 @@
 
 #include "xmla/dime.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -41,6 +42,12 @@ public:
 	virtual void SetDeadline(double seconds) {
 		(void)seconds;
 	}
+	//! While `flag` is set, a blocked or later Recv closes the channel and
+	//! throws ConnectionError. The flag is shared so that another thread can
+	//! stop a wait it cannot reach any other way.
+	virtual void SetAbortFlag(std::shared_ptr<std::atomic<bool>> flag) {
+		(void)flag;
+	}
 };
 
 //! A real TCP socket, with a deadline on every wait (FR-025).
@@ -55,9 +62,14 @@ public:
 	Bytes Recv(size_t size) override;
 	void Close() override;
 	void SetDeadline(double seconds) override;
+	void SetAbortFlag(std::shared_ptr<std::atomic<bool>> flag) override {
+		abort_ = std::move(flag);
+	}
 
 private:
 	int fd_ = -1;
+	double timeout_seconds_ = 0;
+	std::shared_ptr<std::atomic<bool>> abort_;
 	bool has_deadline_ = false;
 	std::chrono::steady_clock::time_point deadline_;
 };
@@ -127,6 +139,10 @@ public:
 	//! See Channel::SetDeadline.
 	void SetDeadline(double seconds) {
 		channel_->SetDeadline(seconds);
+	}
+	//! See Channel::SetAbortFlag.
+	void SetAbortFlag(std::shared_ptr<std::atomic<bool>> flag) {
+		channel_->SetAbortFlag(std::move(flag));
 	}
 
 	//! Send one DIME message. `options` carries the negotiation bits: NEGO is

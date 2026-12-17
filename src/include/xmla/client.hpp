@@ -14,6 +14,7 @@
 
 #include "xmla/sealing.hpp"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -216,6 +217,22 @@ public:
 	void SetQueryTimeout(double seconds) {
 		query_timeout_seconds_ = seconds;
 	}
+
+	//! Let another thread stop this session's waits; see Channel::SetAbortFlag.
+	//! Call after Open.
+	void SetAbortFlag(std::shared_ptr<std::atomic<bool>> flag);
+
+	//! The id the server gave this session, or empty before the first response.
+	//! Still readable after the connection has closed.
+	const std::string &session_id() const {
+		return session_id_;
+	}
+
+	//! Ask the server to stop what the session with this id is running. For a
+	//! query whose own connection was closed at its time limit: closing is meant
+	//! to end it, and this says so explicitly. Throws what the server answers if
+	//! it refuses.
+	void CancelSession(const std::string &target_session_id);
 
 	State state() const {
 		return state_;

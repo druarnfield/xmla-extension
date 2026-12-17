@@ -8,6 +8,9 @@
 #include "xmla/errors.hpp"
 #include "xmla_connection.hpp"
 
+#include <functional>
+#include <mutex>
+
 namespace duckdb {
 
 namespace {
@@ -25,8 +28,27 @@ namespace {
 //!
 //! The scan does not have that problem because it knows its columns from the
 //! catalog before it asks for anything.
+//! A chunked run that hands its rows over as chunks finish.
+//!
+//! Shared and mutable, where bind data is neither: a statement is bound once and
+//! may be executed more than once, and each execution needs a run of its own.
+struct XmlaStream {
+	std::mutex mutex;
+	//! Builds a new run from scratch, opening its own session.
+	std::function<std::shared_ptr<xmla::chunking::ChunkRunner>()> make;
+	//! The run that bind started in order to learn the columns, and the rows of
+	//! its first finished chunk. Both are taken by the first execution.
+	std::shared_ptr<xmla::chunking::ChunkRunner> primed;
+	xmla::Rowset first;
+	bool has_first = false;
+	std::string run_id;
+};
+
 struct XmlaBindData : public TableFunctionData {
+	//! The whole result, or for a chunked run only its columns and their types.
 	xmla::Rowset rowset;
+	//! Set for a chunked run.
+	std::shared_ptr<XmlaStream> stream;
 	//! The type of each output column. All VARCHAR with types := 'text'.
 	vector<LogicalType> types;
 	//! Whether any column is something other than VARCHAR.
@@ -35,6 +57,11 @@ struct XmlaBindData : public TableFunctionData {
 
 struct XmlaGlobalState : public GlobalTableFunctionState {
 	idx_t offset = 0;
+	//! A chunked run: the run, the chunk being handed out, and where each of
+	//! that chunk's columns goes in the output (or INVALID_INDEX for nowhere).
+	std::shared_ptr<xmla::chunking::ChunkRunner> runner;
+	xmla::Rowset current;
+	vector<idx_t> mapping;
 	//! Text staging for a typed scan: values land here and are cast across.
 	DataChunk text;
 	bool text_ready = false;
@@ -86,6 +113,8 @@ struct XmlaChunking {
 	std::string to;
 	idx_t size = 1;
 	idx_t parallel = 1;
+	bool skip_failed = false;
+	std::string run_id;
 };
 
 //! How a value of this SQL type is written into a query.
@@ -180,6 +209,17 @@ XmlaChunking ChunkingFrom(TableFunctionBindInput &input) {
 				throw BinderException("xmla: chunk_size must be 1 or more");
 			}
 			chunking.size = NumericCast<idx_t>(size);
+		} else if (key == "chunk_on_error") {
+			any_other = true;
+			const auto value = StringUtil::Lower(StringValue::Get(named.second));
+			if (value == "skip") {
+				chunking.skip_failed = true;
+			} else if (value != "fail") {
+				throw BinderException("xmla: chunk_on_error must be 'fail' or 'skip', not '%s'", value);
+			}
+		} else if (key == "run_id") {
+			any_other = true;
+			chunking.run_id = StringValue::Get(named.second);
 		} else if (key == "chunk_parallel") {
 			any_other = true;
 			const auto parallel = named.second.GetValue<int64_t>();
@@ -190,7 +230,7 @@ XmlaChunking ChunkingFrom(TableFunctionBindInput &input) {
 		}
 	}
 	if (!chunking.enabled && any_other) {
-		throw BinderException("xmla: chunk_values, chunk_from, chunk_to, chunk_size and chunk_parallel need chunk_column");
+		throw BinderException("xmla: the chunk_ arguments and run_id need chunk_column");
 	}
 	if (chunking.has_values && (!chunking.from.empty() || !chunking.to.empty())) {
 		throw BinderException("xmla: chunk_from and chunk_to apply to discovered values; with chunk_values, "
@@ -323,7 +363,19 @@ void DescribeRowset(XmlaBindData &bind, const XmlaShape &shape, vector<LogicalTy
 		names.push_back(Identifier(shown[i]));
 		LogicalType type = LogicalType::VARCHAR;
 		if (shape.server_types && i < rowset.column_types.size()) {
-			type = TypeForXsd(rowset.column_types[i]);
+			std::string xsd = rowset.column_types[i];
+			const bool declared = i < rowset.column_declared.size() && rowset.column_declared[i];
+			if (bind.stream && !declared &&
+				(xsd.empty() || KindForXsd(xsd) == xmla::chunking::LiteralKind::NUMBER)) {
+				// A chunked run fixes its types after ONE chunk. A type the schema
+				// declares holds for every chunk. One taken from values does not:
+				// a measure can be whole numbers in this chunk and fractions in the
+				// next, or have no value here at all. Such a column is DOUBLE, which
+				// holds any number, and a later value that is not a number is an
+				// error naming the column.
+				xsd = "double";
+			}
+			type = TypeForXsd(xsd);
 		}
 		if (type != LogicalType::VARCHAR) {
 			bind.typed = true;
@@ -422,7 +474,27 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 		// thing standing between a caller and a writeback. Neither check is
 		// sufficient on its own: grant the account read-only permissions.
 		if (!chunking.enabled) {
-			result->rowset = session->Execute(statement, params.catalog);
+			if (timeout_after > 0) {
+				// Learn the session's id first, so that a query stopped at the
+				// limit can be cancelled by name as well as by hanging up.
+				session->SetQueryTimeout(0);
+				std::map<std::string, std::string> one;
+				one["PropertyName"] = "ProviderName";
+				session->Discover("DISCOVER_PROPERTIES", one);
+				session->SetQueryTimeout(timeout_after);
+			}
+			try {
+				result->rowset = session->Execute(statement, params.catalog);
+			} catch (const xmla::TimeoutError &) {
+				try {
+					auto other = open();
+					other->CancelSession(session->session_id());
+					other->Close();
+				} catch (const xmla::XmlaError &) {
+					// Hanging up was the request to stop; this was the reminder.
+				}
+				throw;
+			}
 		} else {
 			if (!chunking.has_values) {
 				DiscoverChunkValues(*session, params.catalog, chunking);
@@ -437,13 +509,39 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 			};
 			run.no_retry_after_seconds = params.timeout_seconds;
 			run.timeout_after_seconds = timeout_after;
+			run.cancel_on_timeout = timeout_after > 0;
 			run.parallel = chunking.parallel;
-			result->rowset = xmla::chunking::ExecuteChunked(
-				session, statement, params.catalog, chunking.column, chunking.kind,
-				xmla::chunking::GroupValues(chunking.values, chunking.size), run);
+			run.skip_failed = chunking.skip_failed;
+			run.run_id = chunking.run_id;
+
+			const auto groups = xmla::chunking::GroupValues(chunking.values, chunking.size);
+			const auto catalog = params.catalog;
+			const auto column = chunking.column;
+			const auto kind = chunking.kind;
+			auto stream = std::make_shared<XmlaStream>();
+			stream->run_id = chunking.run_id;
+			stream->make = [open, statement, catalog, column, kind, groups, run]() {
+				return std::make_shared<xmla::chunking::ChunkRunner>(open(), statement, catalog, column, kind, groups,
+																	 run);
+			};
+			// Run until one chunk has produced rows: its columns are the result's
+			// columns. The rest waits for the scan.
+			stream->primed = std::make_shared<xmla::chunking::ChunkRunner>(std::move(session), statement, catalog,
+																		   column, kind, groups, run);
+			stream->primed->Prime();
+			stream->has_first = stream->primed->Next(stream->first, nullptr, nullptr);
+			if (!stream->has_first) {
+				throw InvalidInputException(
+					"xmla: no chunk returned a result, so the columns are not known. Every chunk failed%s",
+					chunking.run_id.empty() ? "; pass run_id and read xmla_run_log to see why"
+											: "; xmla_run_log('" + chunking.run_id + "') says why");
+			}
+			result->rowset.columns = stream->first.columns;
+			result->rowset.column_types = stream->first.column_types;
+			result->rowset.column_declared = stream->first.column_declared;
+			result->stream = stream;
 		}
-		// A session closed at the time limit is not replaced unless there was
-		// more for it to do.
+		// A chunked run keeps its session; anything else is finished with it.
 		if (session) {
 			session->Close();
 		}
@@ -455,18 +553,77 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 	return std::move(result);
 }
 
-unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<XmlaGlobalState>();
+//! Where each column of `rowset` goes among the columns bind advertised.
+vector<idx_t> MapColumns(const xmla::Rowset &rowset, const std::vector<std::string> &advertised) {
+	vector<idx_t> mapping(rowset.columns.size(), DConstants::INVALID_INDEX);
+	for (idx_t i = 0; i < rowset.columns.size(); i++) {
+		if (i < advertised.size() && advertised[i] == rowset.columns[i]) {
+			mapping[i] = i;
+			continue;
+		}
+		for (idx_t j = 0; j < advertised.size(); j++) {
+			if (advertised[j] == rowset.columns[i]) {
+				mapping[i] = j;
+				break;
+			}
+		}
+	}
+	return mapping;
+}
+
+unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &, TableFunctionInitInput &input) {
+	auto state = make_uniq<XmlaGlobalState>();
+	if (!input.bind_data) {
+		return std::move(state);
+	}
+	const auto &bind_data = input.bind_data->Cast<XmlaBindData>();
+	if (!bind_data.stream) {
+		return std::move(state);
+	}
+	auto &stream = *bind_data.stream;
+	try {
+		std::lock_guard<std::mutex> lock(stream.mutex);
+		if (stream.primed) {
+			// The run bind started. Its first chunk is already here.
+			state->runner = std::move(stream.primed);
+			stream.primed.reset();
+			if (stream.has_first) {
+				state->current = std::move(stream.first);
+				stream.first = xmla::Rowset();
+				stream.has_first = false;
+			}
+		} else {
+			// A statement executed again: a run of its own, from the start.
+			state->runner = stream.make();
+		}
+	} catch (const xmla::XmlaError &error) {
+		RethrowXmlaError(error);
+	}
+	state->mapping = MapColumns(state->current, bind_data.rowset.columns);
+	state->runner->Start();
+	return std::move(state);
+}
+
+//! How far a chunked run has got, as a percentage; -1 for anything else.
+double ScanProgress(ClientContext &, const FunctionData *, const GlobalTableFunctionState *global_state) {
+	if (!global_state) {
+		return -1;
+	}
+	const auto &state = global_state->Cast<XmlaGlobalState>();
+	return state.runner ? state.runner->Progress() * 100.0 : -1;
 }
 
 //! Write `count` rows starting at `offset` into VARCHAR vectors, one per
 //! rowset column.
-void FillText(const xmla::Rowset &rowset, idx_t offset, idx_t count, DataChunk &target) {
+void FillText(const xmla::Rowset &rowset, idx_t offset, idx_t count, DataChunk &target,
+			  const vector<idx_t> *mapping = nullptr) {
 	// A cell carries its own column INDEX, and DescribeRowset advertised the
 	// columns in exactly rowset.columns order — so a cell's column is already
 	// the output column and there is no name lookup at all. The map-per-row this
 	// replaced hashed a column name once per value.
-	const idx_t columns = MinValue<idx_t>(target.ColumnCount(), rowset.columns.size());
+	// A chunk of a chunked run is placed by `mapping`, because nothing promises
+	// that every chunk lists its columns in the order the first one did.
+	const idx_t columns = mapping ? target.ColumnCount() : MinValue<idx_t>(target.ColumnCount(), rowset.columns.size());
 	vector<string_t *> vectors(columns, nullptr);
 	vector<ValidityMask *> validities(columns, nullptr);
 	for (idx_t col = 0; col < columns; col++) {
@@ -483,10 +640,13 @@ void FillText(const xmla::Rowset &rowset, idx_t offset, idx_t count, DataChunk &
 		}
 		const auto cells = rowset.Row(offset + row);
 		for (const auto *cell = cells.begin(); cell != cells.end(); ++cell) {
-			if (cell->column >= columns) {
+			idx_t col = cell->column;
+			if (mapping) {
+				col = col < mapping->size() ? (*mapping)[col] : DConstants::INVALID_INDEX;
+			}
+			if (col >= columns) {
 				continue;
 			}
-			const idx_t col = cell->column;
 			validities[col]->SetValid(row);
 			vectors[col][row] = StringVector::AddString(target.data[col], cell->value.data(), cell->value.size());
 		}
@@ -496,7 +656,32 @@ void FillText(const xmla::Rowset &rowset, idx_t offset, idx_t count, DataChunk &
 void Scan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &bind_data = data.bind_data->Cast<XmlaBindData>();
 	auto &state = data.global_state->Cast<XmlaGlobalState>();
-	const auto &rowset = bind_data.rowset;
+
+	// A chunked run: when the chunk in hand is used up, wait for the next one.
+	if (state.runner) {
+		while (state.offset >= state.current.size()) {
+			xmla::Rowset next;
+			bool more = false;
+			try {
+				more = state.runner->Next(next, nullptr, [&context]() {
+					if (context.IsInterrupted()) {
+						throw InterruptException();
+					}
+				});
+			} catch (const xmla::XmlaError &error) {
+				RethrowXmlaError(error);
+			}
+			if (!more) {
+				output.SetChildCardinality(0);
+				return;
+			}
+			state.current = std::move(next);
+			state.offset = 0;
+			state.mapping = MapColumns(state.current, bind_data.rowset.columns);
+		}
+	}
+	const auto &rowset = state.runner ? state.current : bind_data.rowset;
+	const vector<idx_t> *mapping = state.runner ? &state.mapping : nullptr;
 
 	const idx_t remaining = rowset.size() - state.offset;
 	const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, remaining);
@@ -507,7 +692,7 @@ void Scan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 
 	// An empty rowset still describes one column, so it can still be selected
 	// from; every value in it is NULL.
-	if (rowset.columns.empty()) {
+	if (bind_data.rowset.columns.empty()) {
 		auto &validity = FlatVector::ValidityMutable(output.data[0]);
 		for (idx_t row = 0; row < count; row++) {
 			validity.SetInvalid(row);
@@ -518,7 +703,7 @@ void Scan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	}
 
 	if (!bind_data.typed) {
-		FillText(rowset, state.offset, count, output);
+		FillText(rowset, state.offset, count, output, mapping);
 		state.offset += count;
 		output.SetChildCardinality(count);
 		return;
@@ -534,7 +719,7 @@ void Scan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 		state.text_ready = true;
 	}
 	state.text.Reset();
-	FillText(rowset, state.offset, count, state.text);
+	FillText(rowset, state.offset, count, state.text, mapping);
 	state.text.SetChildCardinality(count);
 
 	const idx_t columns = MinValue<idx_t>(output.ColumnCount(), bind_data.types.size());
@@ -546,13 +731,69 @@ void Scan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 		string error;
 		if (!VectorOperations::TryCast(context, state.text.data[col], output.data[col], count, &error)) {
 			throw ConversionException(
-				"xmla: the server reports column \"%s\" as %s but a value in it does not convert: %s. "
+				"xmla: column \"%s\" is %s but a value in it does not convert: %s. "
 				"Pass types := 'text' to read every column as text.",
-				rowset.columns[col], rowset.column_types[col], error);
+				bind_data.rowset.columns[col], bind_data.types[col].ToString(), error);
 		}
 	}
 	state.offset += count;
 	output.SetChildCardinality(count);
+}
+
+//! xmla_run_log(run_id): one row per chunk of that run, as it stands now.
+struct RunLogBindData : public TableFunctionData {
+	std::vector<xmla::chunking::ChunkLogEntry> entries;
+};
+
+unique_ptr<FunctionData> RunLogBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+									vector<Identifier> &names) {
+	auto result = make_uniq<RunLogBindData>();
+	// A run nobody has heard of has no chunks yet. Not an error: a caller that
+	// polls for progress may well ask before the run has registered itself.
+	if (!input.inputs[0].IsNull()) {
+		const auto log = xmla::chunking::RunLog::Find(StringValue::Get(input.inputs[0]));
+		if (log) {
+			result->entries = log->Snapshot();
+		}
+	}
+	names.emplace_back("chunk_values");
+	return_types.push_back(LogicalType::LIST(LogicalType::VARCHAR));
+	names.emplace_back("status");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("seconds");
+	return_types.emplace_back(LogicalType::DOUBLE);
+	names.emplace_back("rows");
+	return_types.emplace_back(LogicalType::BIGINT);
+	names.emplace_back("error");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("cancel");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	return std::move(result);
+}
+
+void RunLogScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &bind_data = data.bind_data->Cast<RunLogBindData>();
+	auto &state = data.global_state->Cast<XmlaGlobalState>();
+	const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.entries.size() - state.offset);
+	for (idx_t row = 0; row < count; row++) {
+		const auto &entry = bind_data.entries[state.offset + row];
+		vector<Value> values;
+		for (const auto &value : entry.values) {
+			values.emplace_back(value);
+		}
+		output.data[0].SetValue(row, Value::LIST(LogicalType::VARCHAR, std::move(values)));
+		output.data[1].SetValue(row, Value(entry.status));
+		output.data[2].SetValue(row, Value::DOUBLE(entry.seconds));
+		output.data[3].SetValue(row, Value::BIGINT(NumericCast<int64_t>(entry.rows)));
+		output.data[4].SetValue(row, entry.error.empty() ? Value(LogicalType::VARCHAR) : Value(entry.error));
+		output.data[5].SetValue(row, entry.cancel.empty() ? Value(LogicalType::VARCHAR) : Value(entry.cancel));
+	}
+	state.offset += count;
+	output.SetChildCardinality(count);
+}
+
+unique_ptr<GlobalTableFunctionState> RunLogInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<XmlaGlobalState>();
 }
 
 }  // namespace
@@ -585,8 +826,14 @@ void RegisterXmlaFunctions(ExtensionLoader &loader) {
 		.AddKeywordOnly("chunk_to", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
 		.AddKeywordOnly("chunk_size", LogicalType::BIGINT, Value(LogicalType::BIGINT))
 		.AddKeywordOnly("chunk_parallel", LogicalType::BIGINT, Value(LogicalType::BIGINT))
-		.AddKeywordOnly("timeout_after", LogicalType::DOUBLE, Value(LogicalType::DOUBLE));
+		.AddKeywordOnly("timeout_after", LogicalType::DOUBLE, Value(LogicalType::DOUBLE))
+		.AddKeywordOnly("chunk_on_error", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
+		.AddKeywordOnly("run_id", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+	execute.table_scan_progress = ScanProgress;
 	loader.RegisterFunction(execute);
+
+	TableFunction run_log("xmla_run_log", {LogicalType::VARCHAR}, RunLogScan, RunLogBind, RunLogInit);
+	loader.RegisterFunction(run_log);
 }
 
 }  // namespace duckdb

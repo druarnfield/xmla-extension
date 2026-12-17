@@ -194,10 +194,20 @@ Rowset Session::RoundtripRowset(const std::string &payload) {
 	stream_->SetDeadline(query_timeout_seconds_);
 	stream_->SendMessage(sealing::SealMessage(*seal_, body), dime::OptionsNegotiated());
 
-	const Bytes raw = stream_->ReceiveMessage();
-	stream_->SetDeadline(0);
-	const Bytes plain = sealing::UnsealMessage(*seal_, raw);
-	const std::string text(plain.begin(), plain.end());
+	// One copy of the response alive at a time where that is possible: the
+	// sealed bytes go as soon as they are unsealed, and the unsealed bytes as
+	// soon as they are text. A response is routinely a hundred megabytes and
+	// several are in flight when chunks run in parallel.
+	std::string text;
+	{
+		Bytes plain;
+		{
+			const Bytes raw = stream_->ReceiveMessage();
+			stream_->SetDeadline(0);
+			plain = sealing::UnsealMessage(*seal_, raw);
+		}
+		text.assign(plain.begin(), plain.end());
+	}
 
 	CaptureSessionId(text);
 	RaiseForFault(text, /*during_authentication=*/false);
@@ -292,6 +302,17 @@ Rowset Session::Discover(const std::string &request_type, const std::map<std::st
 Rowset Session::Execute(const std::string &statement, const std::string &catalog) {
 	RequireAuthenticated();
 	return RoundtripRowset(envelopes::Execute(statement, catalog, session_id_));
+}
+
+void Session::SetAbortFlag(std::shared_ptr<std::atomic<bool>> flag) {
+	if (stream_) {
+		stream_->SetAbortFlag(std::move(flag));
+	}
+}
+
+void Session::CancelSession(const std::string &target_session_id) {
+	RequireAuthenticated();
+	RoundtripRowset(envelopes::Cancel(target_session_id, session_id_));
 }
 
 void Session::SendRequest(const std::string &payload) {

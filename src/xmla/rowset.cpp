@@ -506,6 +506,14 @@ std::vector<std::string> RowStreamParser::column_types() const {
 	return out;
 }
 
+std::vector<bool> RowStreamParser::column_declared() const {
+	std::vector<bool> out(columns_.size(), false);
+	for (size_t i = 0; i < out.size() && i < types_.size(); i++) {
+		out[i] = !types_[i].declared.empty();
+	}
+	return out;
+}
+
 void RowStreamParser::Compact() {
 	// Everything already consumed, whether or not a row is open.
 	//
@@ -674,6 +682,7 @@ Rowset ParseRowset(const std::string &text) {
 	// in the union until that row has been seen.
 	out.columns = parser.columns();
 	out.column_types = parser.column_types();
+	out.column_declared = parser.column_declared();
 	return out;
 }
 
@@ -682,6 +691,7 @@ void AppendRowset(Rowset &into, Rowset &&from) {
 		throw ProtocolError("rowset exceeds the addressable number of cells");
 	}
 	into.column_types.resize(into.columns.size());
+	into.column_declared.resize(into.columns.size(), false);
 	std::vector<uint32_t> mapping(from.columns.size());
 	for (size_t i = 0; i < from.columns.size(); i++) {
 		size_t at = into.ColumnIndex(from.columns[i]);
@@ -689,6 +699,10 @@ void AppendRowset(Rowset &into, Rowset &&from) {
 			at = into.columns.size();
 			into.columns.push_back(from.columns[i]);
 			into.column_types.push_back(std::string());
+			into.column_declared.push_back(false);
+		}
+		if (i < from.column_declared.size() && from.column_declared[i]) {
+			into.column_declared[at] = true;
 		}
 		mapping[i] = static_cast<uint32_t>(at);
 		const std::string type = i < from.column_types.size() ? from.column_types[i] : std::string();

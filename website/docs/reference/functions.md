@@ -57,7 +57,8 @@ xmla_execute(connection, statement [, catalog := ...] [, secret := ...]
              [, types := 'server' | 'text'] [, names := 'short' | 'full']
              [, chunk_column := ...] [, chunk_values := [...]]
              [, chunk_from := ...] [, chunk_to := ...] [, chunk_size := N]
-             [, chunk_parallel := N] [, timeout_after := seconds])
+             [, chunk_parallel := N] [, timeout_after := seconds]
+             [, chunk_on_error := 'fail' | 'skip'] [, run_id := ...])
 ```
 
 Sends a read-only analytic statement — DAX for a tabular model, MDX for a cube —
@@ -140,6 +141,8 @@ of one column, and return all the rows as one result.
 | `chunk_size` | Values per query. Default 1. |
 | `chunk_parallel` | Queries to run at once, 1 to 16, each on its own connection. Default 1. |
 | `timeout_after` | Seconds any one query may take. See below. Works without `chunk_column` too. |
+| `chunk_on_error` | `'fail'` (default) ends the statement at the first chunk that fails. `'skip'` records it and carries on. |
+| `run_id` | A name for this run, so that `xmla_run_log` can report on it. |
 
 ```sql
 SELECT * FROM xmla_execute('secret=ssas',
@@ -177,9 +180,17 @@ SELECT * FROM xmla_execute('secret=ssas', '...', chunk_column := 'Calendar[Month
 
 Things to know:
 
-- All chunks run on one connection, one after another, when the query is
-  planned. Rows come back in chunk order. Nothing is returned until every chunk
-  has finished, and `EXPLAIN` or `DESCRIBE` runs them all.
+- Rows are handed over as each chunk finishes, **in the order chunks finish**,
+  which with `chunk_parallel` above 1 is not the order of the values. Add
+  `ORDER BY` if the order matters. Memory is bounded by the chunks in flight,
+  not by the size of the run.
+- Planning the query runs chunks until one returns a result, to learn the
+  columns; the rest run when the query executes. So `DESCRIBE` costs one chunk.
+- **Column types are fixed by that first chunk.** A type the server declares
+  holds for every chunk. A column it leaves untyped, which is every MDX
+  measure, is `DOUBLE` unless the first chunk shows it holding something that
+  is not a number. A later value that does not fit is an error naming the
+  column. `types := 'text'` avoids the question.
 - An error from the server on any chunk fails the statement and is not retried.
   The message names the chunk and how long it ran:
   `chunk 202601 failed after 12 s: ...`. A dropped connection is retried once.
@@ -207,16 +218,52 @@ What happens next depends on the chunk:
   that query fit; the query has to change.
 - Without `chunk_column` the statement simply fails.
 
+When a query is stopped at the limit, the server is also asked, from another
+connection, to cancel that session by its id. If the server refuses, closing
+the connection still stands. `xmla_run_log` shows which happened.
+
 #### Running chunks at once
 
 `chunk_parallel := 4` runs up to four chunks at a time. Each worker logs in on
-its own connection and takes the next chunk when it finishes one. Rows still
-come back in chunk order. The first failure stops the run: chunks already
-running finish or reach their time limit, and no new ones start. Cancelling
-the statement works the same way, so with long chunks it can take up to
-`timeout_after` to return.
+its own connection and takes the next chunk when it finishes one. A worker
+whose result has not been collected yet waits before starting another. The
+first failure stops the run, and so does cancelling the statement: waits on the
+server are cut short, so both take effect within about a second.
 
 This puts that many queries on the server at once. Start low.
+
+#### Watching a run, and finding what failed
+
+Give the run a name and ask about it, during or after:
+
+```sql
+SELECT * FROM xmla_execute('secret=ssas', '...', chunk_column := 'Calendar[Month Key]',
+                           chunk_values := ['202601', '202602', '202603'],
+                           chunk_on_error := 'skip', run_id := 'load-42');
+
+SELECT * FROM xmla_run_log('load-42');
+```
+
+| Column | Meaning |
+|---|---|
+| `chunk_values` | The values in the chunk. |
+| `status` | `queued`, `running`, `done`, `failed`, or `split`: stopped at the time limit and replaced by two smaller chunks, which have rows of their own. |
+| `seconds` | How long it ran. |
+| `rows` | Rows it returned. |
+| `error` | Why it failed. |
+| `cancel` | For a chunk stopped at the time limit: `acknowledged`, or `refused: ...`. |
+
+The log lives in the process, so a program that embeds DuckDB can read it from
+a second connection while the first is still running the query: that is how to
+show progress. The newest 64 runs are kept, and reusing an id replaces the
+earlier run. An id nobody has used yet returns no rows.
+
+With `chunk_on_error := 'skip'` the statement succeeds with the rows of the
+chunks that worked, and the log's `failed` rows are the values to run again.
+If no chunk at all returns a result, the statement fails, since there are no
+columns to report.
+
+DuckDB's own progress figure for the query is the share of values dealt with.
 
 ## `ATTACH`
 

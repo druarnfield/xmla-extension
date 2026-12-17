@@ -319,5 +319,23 @@ std::string Execute(const std::string &statement, const std::string &catalog, co
 		   "</PropertyList></Properties></Execute></Body></Envelope>";
 }
 
+std::string Cancel(const std::string &target_session_id, const std::string &session_id) {
+	if (target_session_id.empty() || target_session_id.size() > 64) {
+		throw ProtocolError("there is no session id to cancel");
+	}
+	for (char c : target_session_id) {
+		const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' ||
+						c == '{' || c == '}';
+		if (!ok) {
+			throw ProtocolError("the session id to cancel is not an id");
+		}
+	}
+	return std::string("<Envelope xmlns=\"") + SOAP_NS + "\">" + SessionHeader(session_id) + "<Body><Execute xmlns=\"" +
+		   XMLA_NS +
+		   "\"><Command><Cancel xmlns=\"http://schemas.microsoft.com/analysisservices/2003/engine\"><SessionID>" +
+		   target_session_id +
+		   "</SessionID></Cancel></Command><Properties><PropertyList/></Properties></Execute></Body></Envelope>";
+}
+
 }  // namespace envelopes
 }  // namespace xmla

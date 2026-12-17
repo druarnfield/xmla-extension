@@ -110,6 +110,7 @@ SocketChannel::SocketChannel(const std::string &host, uint16_t port, double time
 			// Back to blocking, so SO_RCVTIMEO/SO_SNDTIMEO govern the session.
 			::fcntl(fd, F_SETFL, flags);
 			fd_ = fd;
+			timeout_seconds_ = timeout_seconds;
 			break;
 		}
 		::close(fd);
@@ -166,37 +167,52 @@ Bytes SocketChannel::Recv(size_t size) {
 		throw ConnectionError("receive on a closed connection");
 	}
 	Bytes buf(size);
+	// Waits are taken in short slices so that three things can end one: the
+	// deadline for the whole exchange, the limit on how long the peer may stay
+	// silent, and another thread asking for this channel to stop.
+	const auto idle_started = std::chrono::steady_clock::now();
 	for (;;) {
+		if (abort_ && abort_->load()) {
+			Close();
+			throw ConnectionError("the request was cancelled");
+		}
+		const auto now = std::chrono::steady_clock::now();
+		long long slice = 250;
 		if (has_deadline_) {
-			// Wait for data no longer than the deadline allows. Closing the
-			// socket is what makes the server abandon the query, so it is done
-			// here and not left to whoever catches the error.
-			const auto now = std::chrono::steady_clock::now();
-			const long long remaining =
+			const long long left =
 				now >= deadline_ ? 0 : std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - now).count();
-			struct pollfd pfd;
-			pfd.fd = fd_;
-			pfd.events = POLLIN;
-			pfd.revents = 0;
-			const int ready = remaining > 0 ? ::poll(&pfd, 1, static_cast<int>(remaining > 60000 ? 60000 : remaining)) : 0;
-			if (ready < 0 && errno == EINTR) {
-				continue;
-			}
-			if (ready == 0) {
-				if (remaining > 60000) {
-					continue;  // a slice of a long wait, not the deadline
-				}
+			if (left <= 0) {
+				// Closing the socket is what makes the server abandon the query,
+				// so it is done here and not left to whoever catches the error.
 				Close();
 				throw TimeoutError("the query ran past its time limit and the connection was closed to stop it");
 			}
+			slice = left < slice ? left : slice;
 		}
-		const ssize_t n = ::recv(fd_, buf.data(), size, 0);
-		if (n < 0) {
+		if (timeout_seconds_ > 0) {
+			const double idle = std::chrono::duration<double>(now - idle_started).count();
+			if (idle >= timeout_seconds_) {
+				throw ConnectionError("timed out waiting for a response");
+			}
+		}
+		struct pollfd pfd;
+		pfd.fd = fd_;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		const int ready = ::poll(&pfd, 1, static_cast<int>(slice));
+		if (ready < 0) {
 			if (errno == EINTR) {
 				continue;
 			}
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				throw ConnectionError("timed out waiting for a response");
+			throw ConnectionError("receive failed");
+		}
+		if (ready == 0) {
+			continue;
+		}
+		const ssize_t n = ::recv(fd_, buf.data(), size, 0);
+		if (n < 0) {
+			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+				continue;
 			}
 			throw ConnectionError("receive failed");
 		}

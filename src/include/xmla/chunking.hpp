@@ -3,7 +3,13 @@
 #include "xmla/client.hpp"
 #include "xmla/rowset.hpp"
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <functional>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <string>
 #include <vector>
@@ -83,15 +89,128 @@ struct ChunkRun {
 	double timeout_after_seconds = 0;
 	//! How many chunks to run at once, each on its own session. Needs `reopen`.
 	size_t parallel = 1;
+	//! Record a failed chunk and carry on with the rest, instead of ending the
+	//! run. What failed is in the run's log. Cancellation still ends the run.
+	bool skip_failed = false;
+	//! When a query is stopped at the time limit, also ask the server to cancel
+	//! it. Costs one small request per login, to learn the session's id.
+	bool cancel_on_timeout = false;
+	//! Keep this run's log where RunLog::Find can reach it. Empty for no.
+	std::string run_id;
 };
 
-//! Run one statement as several queries, one per group of values, and return
-//! the rows of all of them in the order of the groups. `session` runs chunks on
-//! the calling thread; with run.parallel above 1, further sessions run others
-//! at the same time. A connection failure is retried once on a new session. A
-//! chunk stopped at the time limit is split, see ChunkRun. The first failure
-//! stops the run and is rethrown as the same error class with the chunk and its
-//! running time in front of the message.
+//! What happened to one chunk of a run.
+struct ChunkLogEntry {
+	std::vector<std::string> values;
+	//! queued, running, done, failed, or split (stopped at the time limit and
+	//! replaced by two smaller chunks, which have entries of their own).
+	std::string status;
+	double seconds = 0;
+	uint64_t rows = 0;
+	std::string error;
+	//! For a chunk stopped at the time limit: "acknowledged" when the server
+	//! accepted the request to cancel it, "refused: ..." when it did not, empty
+	//! when none was sent.
+	std::string cancel;
+};
+
+//! The record of one chunked run, readable while the run is still going.
+//!
+//! A run given a `run_id` is kept in a process-wide registry, newest
+//! KEPT_RUNS only, so that a caller in the same process can ask how it is
+//! getting on from another connection, and afterwards which chunks to redo.
+class RunLog {
+public:
+	static const size_t KEPT_RUNS = 64;
+
+	//! A new log. Registered under `run_id`, replacing an earlier run of the
+	//! same id, unless the id is empty.
+	static std::shared_ptr<RunLog> Create(const std::string &run_id);
+	//! The log of that run, or null.
+	static std::shared_ptr<RunLog> Find(const std::string &run_id);
+
+	size_t Add(const std::vector<std::string> &values, const std::string &status);
+	void Update(size_t index, const std::function<void(ChunkLogEntry &)> &change);
+	std::vector<ChunkLogEntry> Snapshot() const;
+
+private:
+	mutable std::mutex mutex_;
+	std::vector<ChunkLogEntry> entries_;
+};
+
+//! Runs one statement as several queries and hands back each chunk's rows as
+//! it finishes, in the order chunks finish.
+//!
+//! Chunks run on worker threads, each with its own session. No more than
+//! `run.parallel` finished chunks wait to be collected: a worker with a result
+//! nobody has taken yet does not start another, so memory is bounded by the
+//! chunks in flight and not by the size of the run.
+class ChunkRunner {
+public:
+	ChunkRunner(std::unique_ptr<Session> first, std::string statement, std::string catalog, ChunkColumn column,
+				LiteralKind kind, const std::vector<std::vector<std::string>> &groups, ChunkRun run);
+	//! Stops the run and waits for its workers.
+	~ChunkRunner();
+
+	//! Run chunks on the calling thread until one has produced rows, or none is
+	//! left. For a caller that must see a result's columns before it can start
+	//! consuming. Throws the run's failure.
+	void Prime();
+	//! Start the workers. Idempotent.
+	void Start();
+	//! The next finished chunk's rows; `position` is where its first value sits
+	//! in the list the run was given. False when every chunk has been handed
+	//! out. Blocks while chunks are running, calling `poll` a few times a second
+	//! so the caller can cancel by throwing. Throws the run's failure.
+	bool Next(Rowset &out, size_t *position, const std::function<void()> &poll);
+	//! End the run now: no new chunk starts and waits on the server are cut short.
+	void Stop();
+	//! The share of values dealt with so far, 0 to 1.
+	double Progress() const;
+	//! The session given at construction, once the run is over. May be null.
+	std::unique_ptr<Session> ReleaseFirstSession();
+
+private:
+	struct Range {
+		size_t begin = 0;
+		size_t end = 0;
+		size_t log_index = 0;
+	};
+	void Work(std::unique_ptr<Session> &mine, bool until_result);
+	void RunRange(std::unique_ptr<Session> &mine, const Range &range);
+	void Reopen(std::unique_ptr<Session> &mine);
+
+	const std::string statement_;
+	const std::string catalog_;
+	const ChunkColumn column_;
+	const LiteralKind kind_;
+	const ChunkRun run_;
+	std::vector<std::string> values_;
+	std::shared_ptr<RunLog> log_;
+	std::unique_ptr<Session> first_;
+	std::shared_ptr<std::atomic<bool>> abort_;
+	std::atomic<bool> stopping_;
+	std::atomic<size_t> done_values_;
+	size_t cap_ = 1;
+
+	std::mutex mutex_;
+	std::condition_variable wake_;
+	std::deque<Range> queue_;
+	std::deque<std::pair<size_t, Rowset>> results_;
+	size_t active_ = 0;
+	size_t workers_ = 0;
+	bool started_ = false;
+	bool stop_ = false;
+	std::exception_ptr error_;
+	//! Logins are made one at a time: the security library underneath has
+	//! never been asked to run several at once.
+	std::mutex open_mutex_;
+	std::vector<std::thread> threads_;
+};
+
+//! Run a statement in chunks and return all the rows together, in the order of
+//! the groups. `session` runs chunks and is given back, possibly replaced or
+//! null. For a caller that wants the whole result at once; see ChunkRunner.
 Rowset ExecuteChunked(std::unique_ptr<Session> &session, const std::string &statement, const std::string &catalog,
 					  const ChunkColumn &column, LiteralKind kind,
 					  const std::vector<std::vector<std::string>> &groups, const ChunkRun &run);

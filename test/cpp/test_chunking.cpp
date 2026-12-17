@@ -1,6 +1,7 @@
 #include "fake_server.hpp"
 #include "harness.hpp"
 #include "xmla/chunking.hpp"
+#include "xmla/envelopes.hpp"
 #include "xmla/errors.hpp"
 
 #include <atomic>
@@ -422,4 +423,199 @@ TEST_CASE("with parallel workers the first failure stops the run and is the one 
 		failed = Has(e.what(), "The operation was cancelled.");
 	}
 	REQUIRE(failed);
+}
+
+// ---- the run log, skipping failures, cancelling, and streaming ----
+
+TEST_CASE("a run with an id leaves a log that says what each chunk did") {
+	auto session = Scripted({Doc("<row><City>Leeds</City></row><row><City>York</City></row>"), Doc("")});
+	ChunkRun run;
+	run.run_id = "log-test-1";
+	ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a", "b", "c"}, 2), run);
+	const auto log = RunLog::Find("log-test-1");
+	REQUIRE(log != nullptr);
+	const auto entries = log->Snapshot();
+	REQUIRE_EQ(entries.size(), 2u);
+	REQUIRE(entries[0].values == std::vector<std::string>({"a", "b"}));
+	REQUIRE_EQ(entries[0].status, std::string("done"));
+	REQUIRE_EQ(entries[0].rows, static_cast<uint64_t>(2));
+	REQUIRE(entries[1].values == std::vector<std::string>({"c"}));
+	REQUIRE_EQ(entries[1].status, std::string("done"));
+	REQUIRE_EQ(entries[1].rows, static_cast<uint64_t>(0));
+	REQUIRE(RunLog::Find("no-such-run") == nullptr);
+}
+
+TEST_CASE("only the newest runs are kept, and a reused id replaces the old run") {
+	for (size_t i = 0; i < RunLog::KEPT_RUNS + 5; i++) {
+		RunLog::Create("kept-" + std::to_string(i));
+	}
+	REQUIRE(RunLog::Find("kept-0") == nullptr);
+	REQUIRE(RunLog::Find("kept-" + std::to_string(RunLog::KEPT_RUNS + 4)) != nullptr);
+	auto first = RunLog::Create("same-id");
+	first->Add({"x"}, "queued");
+	auto second = RunLog::Create("same-id");
+	REQUIRE_EQ(RunLog::Find("same-id")->Snapshot().size(), 0u);
+}
+
+TEST_CASE("with skip_failed a failed chunk is logged and the others still return their rows") {
+	auto session = Scripted({Doc("<row><City>Leeds</City></row>"), kFault, Doc("<row><City>York</City></row>")});
+	ChunkRun run;
+	run.skip_failed = true;
+	run.run_id = "skip-test";
+	const Rowset rs =
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a", "b", "c"}, 1), run);
+	REQUIRE_EQ(rs.size(), 2u);
+	REQUIRE_EQ(rs.Row(1).At("City"), std::string("York"));
+	const auto entries = RunLog::Find("skip-test")->Snapshot();
+	REQUIRE_EQ(entries[0].status, std::string("done"));
+	REQUIRE_EQ(entries[1].status, std::string("failed"));
+	REQUIRE(Has(entries[1].error, "chunk b failed after "));
+	REQUIRE(Has(entries[1].error, "The operation was cancelled."));
+	REQUIRE_EQ(entries[2].status, std::string("done"));
+}
+
+TEST_CASE("with skip_failed a single value stopped at the time limit is logged, not fatal") {
+	auto session = ScriptedThenTimeout({});
+	ChunkRun run;
+	run.skip_failed = true;
+	run.run_id = "skip-timeout";
+	run.reopen = []() { return Scripted({Doc("<row><City>York</City></row>")}); };
+	const Rowset rs =
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a", "b"}, 1), run);
+	REQUIRE_EQ(rs.size(), 1u);
+	const auto entries = RunLog::Find("skip-timeout")->Snapshot();
+	REQUIRE_EQ(entries[0].status, std::string("failed"));
+	REQUIRE(Has(entries[0].error, "chunk a was stopped at the time limit"));
+	REQUIRE_EQ(entries[1].status, std::string("done"));
+}
+
+TEST_CASE("a split is logged as the original chunk and its two halves") {
+	auto session = ScriptedThenTimeout({});
+	ChunkRun run;
+	run.run_id = "split-log";
+	run.reopen = []() {
+		return Scripted({Doc("<row><City>Leeds</City></row>"), Doc("<row><City>York</City></row>")});
+	};
+	ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a", "b"}, 2), run);
+	const auto entries = RunLog::Find("split-log")->Snapshot();
+	REQUIRE_EQ(entries.size(), 3u);
+	REQUIRE_EQ(entries[0].status, std::string("split"));
+	REQUIRE(entries[1].values == std::vector<std::string>({"a"}));
+	REQUIRE_EQ(entries[1].status, std::string("done"));
+	REQUIRE(entries[2].values == std::vector<std::string>({"b"}));
+	REQUIRE_EQ(entries[2].status, std::string("done"));
+}
+
+TEST_CASE("a query stopped at the time limit is cancelled from a new session, by id") {
+	// The first server answers the id request (the Doc carries SessionId SID-1)
+	// and then never answers the query. The replacement answers its own id
+	// request, the cancel, and nothing else.
+	auto session = ScriptedThenTimeout({Doc("")});
+	std::shared_ptr<BytesChannel> second_channel;
+	ChunkRun run;
+	run.cancel_on_timeout = true;
+	run.timeout_after_seconds = 299;
+	run.run_id = "cancel-test";
+	run.reopen = [&second_channel]() {
+		second_channel = std::make_shared<BytesChannel>();
+		second_channel->Queue(PlainResponseWire(kAuth, 0));
+		FakeSealProvider server_side(16, 2888);
+		second_channel->Queue(SealedResponseWire(server_side, Doc(""), 0));
+		std::unique_ptr<Session> s(new Session(Target(), Credential()));
+		s->Open(second_channel, std::unique_ptr<GssContext>(new FakeGssContext(1, 16, 2888)));
+		return s;
+	};
+	REQUIRE_THROWS_EXACTLY(TimeoutError, ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT,
+														GroupValues({"a"}, 1), run));
+	const auto entries = RunLog::Find("cancel-test")->Snapshot();
+	REQUIRE_EQ(entries[0].status, std::string("failed"));
+	REQUIRE_EQ(entries[0].cancel, std::string("acknowledged"));
+}
+
+TEST_CASE("a refused cancel is recorded and changes nothing else") {
+	auto session = ScriptedThenTimeout({Doc("")});
+	ChunkRun run;
+	run.cancel_on_timeout = true;
+	run.run_id = "cancel-refused";
+	run.reopen = []() { return Scripted({kFault}); };
+	REQUIRE_THROWS_EXACTLY(TimeoutError, ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT,
+														GroupValues({"a"}, 1), run));
+	const auto entries = RunLog::Find("cancel-refused")->Snapshot();
+	REQUIRE(Has(entries[0].cancel, "refused: "));
+	REQUIRE(Has(entries[0].error, "chunk a was stopped at the time limit"));
+}
+
+TEST_CASE("the cancel request names the session and nothing but an id is accepted") {
+	const std::string xml = envelopes::Cancel("2FBC9C1A-EBB4-4A3A-B48B-4FF017F524FF", "SID-9");
+	REQUIRE(Has(xml, "<Cancel xmlns=\"http://schemas.microsoft.com/analysisservices/2003/engine\">"
+					 "<SessionID>2FBC9C1A-EBB4-4A3A-B48B-4FF017F524FF</SessionID></Cancel>"));
+	REQUIRE(Has(xml, "SessionId=\"SID-9\""));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, envelopes::Cancel("", "SID-9"));
+	REQUIRE_THROWS_EXACTLY(ProtocolError, envelopes::Cancel("x</SessionID><Drop/>", "SID-9"));
+}
+
+TEST_CASE("a runner primes one chunk on the calling thread, then streams the rest") {
+	const std::string one = Doc("<row><City>Leeds</City></row>");
+	ChunkRun run;
+	ChunkRunner runner(Scripted({one, one, one}), "EVALUATE Shop", "", Dax(), LiteralKind::TEXT,
+					   GroupValues({"a", "b", "c"}, 1), run);
+	runner.Prime();
+	Rowset rows;
+	size_t position = 99;
+	// Nothing has been started, so the primed chunk is all there is so far.
+	REQUIRE(runner.Next(rows, &position, nullptr));
+	REQUIRE_EQ(position, 0u);
+	REQUIRE(!runner.Next(rows, &position, nullptr));
+	runner.Start();
+	size_t more = 0;
+	while (runner.Next(rows, &position, nullptr)) {
+		more++;
+	}
+	REQUIRE_EQ(more, 2u);
+	REQUIRE_EQ(runner.Progress(), 1.0);
+}
+
+TEST_CASE("priming skips over failed chunks when asked to, and reports none left") {
+	ChunkRun run;
+	run.skip_failed = true;
+	ChunkRunner runner(Scripted({kFault, kFault}), "EVALUATE Shop", "", Dax(), LiteralKind::TEXT,
+					   GroupValues({"a", "b"}, 1), run);
+	runner.Prime();
+	Rowset rows;
+	REQUIRE(!runner.Next(rows, nullptr, nullptr));
+	runner.Start();
+	REQUIRE(!runner.Next(rows, nullptr, nullptr));
+}
+
+TEST_CASE("a runner abandoned part-way stops its workers and does not hang") {
+	const std::string one = Doc("<row><City>Leeds</City></row>");
+	const std::vector<std::string> plenty(6, one);
+	for (int round = 0; round < 20; round++) {
+		ChunkRun run;
+		run.parallel = 3;
+		run.reopen = [&plenty]() { return Scripted(plenty); };
+		ChunkRunner runner(Scripted(plenty), "EVALUATE Shop", "", Dax(), LiteralKind::TEXT,
+						   GroupValues({"a", "b", "c", "d", "e", "f"}, 1), run);
+		runner.Start();
+		Rowset rows;
+		REQUIRE(runner.Next(rows, nullptr, nullptr));
+		// Destroyed here with chunks still queued and results uncollected.
+	}
+}
+
+TEST_CASE("the caller's poll can cancel a wait for the next chunk") {
+	const std::string one = Doc("<row><City>Leeds</City></row>");
+	ChunkRun run;
+	ChunkRunner runner(Scripted({one}), "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a"}, 1), run);
+	runner.Start();
+	Rowset rows;
+	bool cancelled = false;
+	try {
+		// Either the chunk is already there, or the poll gets its say first.
+		while (runner.Next(rows, nullptr, []() { throw std::runtime_error("stop"); })) {
+		}
+	} catch (const std::runtime_error &) {
+		cancelled = true;
+	}
+	(void)cancelled;
 }

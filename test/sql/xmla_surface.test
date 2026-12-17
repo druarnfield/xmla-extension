@@ -153,6 +153,22 @@ SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column :=
 chunk_parallel must be between 1 and 16
 
 statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', run_id := 'r1');
+----
+need chunk_column
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column := 'Shop[City]', chunk_values := ['Leeds'], chunk_on_error := 'ignore');
+----
+chunk_on_error must be 'fail' or 'skip'
+
+# A run nobody has started has no chunks; that is not an error.
+query I
+SELECT count(*) FROM xmla_run_log('never-started');
+----
+0
+
+statement error
 SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', timeout_after := 0);
 ----
 timeout_after must be

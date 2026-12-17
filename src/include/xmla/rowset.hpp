@@ -38,6 +38,12 @@ struct Rowset {
 	//! See RowStreamParser::column_types.
 	std::vector<std::string> column_types;
 
+	//! One entry per column: whether its type was DECLARED by the response's
+	//! schema block (true) or taken from what its cells said (false). A caller
+	//! that must fix a type before it has seen every row can trust the first
+	//! kind and not the second.
+	std::vector<bool> column_declared;
+
 	//! Every present value, in row-major order, each tagged with its column.
 	//!
 	//! This replaced a std::map<std::string, std::string> per row. A row is
@@ -164,6 +170,8 @@ public:
 	//! and anything else falls back to "string". Empty means the server said
 	//! nothing at all. Like columns(), this is only final after the last row.
 	std::vector<std::string> column_types() const;
+	//! Whether each column's type came from the schema block.
+	std::vector<bool> column_declared() const;
 
 	//! Bytes the parser is still holding.
 	//!
