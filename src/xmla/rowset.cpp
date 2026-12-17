@@ -677,6 +677,38 @@ Rowset ParseRowset(const std::string &text) {
 	return out;
 }
 
+void AppendRowset(Rowset &into, Rowset &&from) {
+	if (into.cells.size() + from.cells.size() > UINT32_MAX) {
+		throw ProtocolError("rowset exceeds the addressable number of cells");
+	}
+	into.column_types.resize(into.columns.size());
+	std::vector<uint32_t> mapping(from.columns.size());
+	for (size_t i = 0; i < from.columns.size(); i++) {
+		size_t at = into.ColumnIndex(from.columns[i]);
+		if (at == Rowset::NO_COLUMN) {
+			at = into.columns.size();
+			into.columns.push_back(from.columns[i]);
+			into.column_types.push_back(std::string());
+		}
+		mapping[i] = static_cast<uint32_t>(at);
+		const std::string type = i < from.column_types.size() ? from.column_types[i] : std::string();
+		std::string &mine = into.column_types[at];
+		if (mine.empty()) {
+			mine = type;
+		} else if (!type.empty()) {
+			mine = Widen(mine, type);
+		}
+	}
+	const uint32_t base = static_cast<uint32_t>(into.cells.size());
+	for (auto &cell : from.cells) {
+		cell.column = mapping[cell.column];
+		into.cells.push_back(std::move(cell));
+	}
+	for (size_t r = 1; r < from.row_starts.size(); r++) {
+		into.row_starts.push_back(base + from.row_starts[r]);
+	}
+}
+
 namespace {
 
 //! Split `[a].[b].[c]` into a, b, c. A `]]` inside brackets is a literal `]`.

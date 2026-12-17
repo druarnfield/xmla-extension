@@ -286,6 +286,11 @@ private:
 //! default `...:rowset` namespace needs no special handling.
 Rowset ParseRowset(const std::string &text);
 
+//! Add the rows of `from` to `into`. Columns are matched by name; one `into`
+//! does not have is appended. Where both give a column a type and they differ,
+//! the type widens as it does between cells of one response.
+void AppendRowset(Rowset &into, Rowset &&from);
+
 //! What a response looks like, with no value in it: everything before the first
 //! <row> (the envelope and any schema block), then that row's tags - names and
 //! attributes - with their text removed. For diagnostics; see XMLA_DEBUG_SHAPE.

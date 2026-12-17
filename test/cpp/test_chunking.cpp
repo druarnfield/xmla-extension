@@ -153,3 +153,32 @@ TEST_CASE("a chunk is described by its position and its first and last value") {
 TEST_CASE("discovery asks for the column's values") {
 	REQUIRE_EQ(DiscoveryStatement(Dax()), std::string("EVALUATE VALUES('Calendar'[Month Key])"));
 }
+
+// ---- rowsets from several chunks ----
+
+static std::string Doc(const std::string &rows) {
+	return "<Envelope><Body><ExecuteResponse><return>"
+		   "<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:rowset\" "
+		   "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><Session SessionId=\"SID-1\"/>" +
+		   rows + "</root></return></ExecuteResponse></Body></Envelope>";
+}
+
+TEST_CASE("rowsets append by column name, and a type widens across them") {
+	Rowset a = ParseRowset(Doc("<row><City>Leeds</City><Units xsi:type=\"xsd:int\">4</Units></row>"));
+	Rowset b = ParseRowset(Doc("<row><Units xsi:type=\"xsd:double\">2.5</Units><Extra>x</Extra><City>York</City></row>"
+							   "<row><City>Hull</City></row>"));
+	AppendRowset(a, std::move(b));
+	REQUIRE_EQ(a.size(), 3u);
+	REQUIRE(a.columns == std::vector<std::string>({"City", "Units", "Extra"}));
+	REQUIRE_EQ(a.column_types[1], std::string("double"));
+	REQUIRE_EQ(a.Row(1).At("City"), std::string("York"));
+	REQUIRE_EQ(a.Row(1).At("Units"), std::string("2.5"));
+	REQUIRE_EQ(a.Row(1).At("Extra"), std::string("x"));
+	REQUIRE_EQ(a.Row(2).At("City"), std::string("Hull"));
+	REQUIRE(!a.Row(0).Has("Extra"));
+
+	Rowset empty;
+	AppendRowset(empty, ParseRowset(Doc("<row><City>Leeds</City></row>")));
+	REQUIRE_EQ(empty.size(), 1u);
+	REQUIRE_EQ(empty.columns.size(), 1u);
+}
