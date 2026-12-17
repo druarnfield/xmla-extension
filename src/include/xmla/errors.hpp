@@ -39,6 +39,14 @@ public:
 };
 
 //! Reached the server; identity could not be established. Check ticket/keytab.
+//! A query ran past its `timeout_after` and the connection was closed to stop
+//! it. A ConnectionError because the connection is gone, and its own type
+//! because the remedy differs: do not retry it, make the query smaller.
+class TimeoutError : public ConnectionError {
+public:
+	using ConnectionError::ConnectionError;
+};
+
 class AuthenticationError : public XmlaError {
 public:
 	using XmlaError::XmlaError;

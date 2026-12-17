@@ -190,9 +190,12 @@ std::string Session::SendAuthenticate(const std::string &token_b64) {
 
 Rowset Session::RoundtripRowset(const std::string &payload) {
 	const Bytes body(payload.begin(), payload.end());
+	// The limit covers this exchange only, and starts when the request leaves.
+	stream_->SetDeadline(query_timeout_seconds_);
 	stream_->SendMessage(sealing::SealMessage(*seal_, body), dime::OptionsNegotiated());
 
 	const Bytes raw = stream_->ReceiveMessage();
+	stream_->SetDeadline(0);
 	const Bytes plain = sealing::UnsealMessage(*seal_, raw);
 	const std::string text(plain.begin(), plain.end());
 

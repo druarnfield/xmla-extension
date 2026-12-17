@@ -85,6 +85,7 @@ struct XmlaChunking {
 	std::string from;
 	std::string to;
 	idx_t size = 1;
+	idx_t parallel = 1;
 };
 
 //! How a value of this SQL type is written into a query.
@@ -118,6 +119,21 @@ xmla::chunking::LiteralKind KindForXsd(const std::string &xsd) {
 		}
 	}
 	return xmla::chunking::LiteralKind::TEXT;
+}
+
+//! timeout_after, in seconds, or 0 when it was not given.
+double TimeoutAfterFrom(TableFunctionBindInput &input) {
+	for (const auto &named : input.named_parameters) {
+		if (named.second.IsNull() || StringUtil::Lower(named.first.GetIdentifierName()) != "timeout_after") {
+			continue;
+		}
+		const auto seconds = named.second.GetValue<double>();
+		if (!(seconds > 0)) {
+			throw BinderException("xmla: timeout_after must be a number of seconds above 0");
+		}
+		return seconds;
+	}
+	return 0;
 }
 
 XmlaChunking ChunkingFrom(TableFunctionBindInput &input) {
@@ -164,10 +180,17 @@ XmlaChunking ChunkingFrom(TableFunctionBindInput &input) {
 				throw BinderException("xmla: chunk_size must be 1 or more");
 			}
 			chunking.size = NumericCast<idx_t>(size);
+		} else if (key == "chunk_parallel") {
+			any_other = true;
+			const auto parallel = named.second.GetValue<int64_t>();
+			if (parallel < 1 || parallel > 16) {
+				throw BinderException("xmla: chunk_parallel must be between 1 and 16");
+			}
+			chunking.parallel = NumericCast<idx_t>(parallel);
 		}
 	}
 	if (!chunking.enabled && any_other) {
-		throw BinderException("xmla: chunk_values, chunk_from, chunk_to and chunk_size need chunk_column");
+		throw BinderException("xmla: chunk_values, chunk_from, chunk_to, chunk_size and chunk_parallel need chunk_column");
 	}
 	if (chunking.has_values && (!chunking.from.empty() || !chunking.to.empty())) {
 		throw BinderException("xmla: chunk_from and chunk_to apply to discovered values; with chunk_values, "
@@ -368,6 +391,7 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 	const auto shape = ShapeFrom(input);
 	const auto statement = StringValue::Get(input.inputs[1]);
 	auto chunking = ChunkingFrom(input);
+	const double timeout_after = TimeoutAfterFrom(input);
 
 	// The read-only guard runs BEFORE any connection is opened.
 	//
@@ -389,7 +413,9 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 	}
 
 	try {
-		auto session = OpenSession(context, params);
+		auto open = SessionFactory(context, params);
+		auto session = open();
+		session->SetQueryTimeout(timeout_after);
 		// Read-only by VALIDATION, not by construction: XMLA's <Statement>
 		// carries the whole command surface. Session::Execute checks again — the
 		// guard belongs with the envelope, and this layer must not be the only
@@ -402,14 +428,25 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 				DiscoverChunkValues(*session, params.catalog, chunking);
 			}
 			xmla::chunking::ChunkRun run;
-			run.reopen = [&context, &params]() { return OpenSession(context, params); };
-			run.before_chunk = [&context]() { context.InterruptCheck(); };
+			run.reopen = open;
+			// Runs on worker threads, so it only reads the flag.
+			run.before_chunk = [&context]() {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+			};
 			run.no_retry_after_seconds = params.timeout_seconds;
+			run.timeout_after_seconds = timeout_after;
+			run.parallel = chunking.parallel;
 			result->rowset = xmla::chunking::ExecuteChunked(
 				session, statement, params.catalog, chunking.column, chunking.kind,
 				xmla::chunking::GroupValues(chunking.values, chunking.size), run);
 		}
-		session->Close();
+		// A session closed at the time limit is not replaced unless there was
+		// more for it to do.
+		if (session) {
+			session->Close();
+		}
 	} catch (const xmla::XmlaError &error) {
 		RethrowXmlaError(error);
 	}
@@ -546,7 +583,9 @@ void RegisterXmlaFunctions(ExtensionLoader &loader) {
 		.AddKeywordOnly("chunk_values", LogicalType::ANY, Value(LogicalType::SQLNULL))
 		.AddKeywordOnly("chunk_from", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
 		.AddKeywordOnly("chunk_to", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
-		.AddKeywordOnly("chunk_size", LogicalType::BIGINT, Value(LogicalType::BIGINT));
+		.AddKeywordOnly("chunk_size", LogicalType::BIGINT, Value(LogicalType::BIGINT))
+		.AddKeywordOnly("chunk_parallel", LogicalType::BIGINT, Value(LogicalType::BIGINT))
+		.AddKeywordOnly("timeout_after", LogicalType::DOUBLE, Value(LogicalType::DOUBLE));
 	loader.RegisterFunction(execute);
 }
 

@@ -10,6 +10,7 @@
 
 #include "xmla/dime.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -33,6 +34,13 @@ public:
 	//! closed. Never blocks past the channel's deadline.
 	virtual Bytes Recv(size_t size) = 0;
 	virtual void Close() = 0;
+	//! Every Recv from now on must finish within `seconds` in total, or the
+	//! channel closes itself and throws TimeoutError. Zero or less removes the
+	//! limit. This bounds a whole exchange; the per-wait timeout does not,
+	//! because it starts again each time the peer sends anything.
+	virtual void SetDeadline(double seconds) {
+		(void)seconds;
+	}
 };
 
 //! A real TCP socket, with a deadline on every wait (FR-025).
@@ -46,9 +54,12 @@ public:
 	void Send(const Bytes &data) override;
 	Bytes Recv(size_t size) override;
 	void Close() override;
+	void SetDeadline(double seconds) override;
 
 private:
 	int fd_ = -1;
+	bool has_deadline_ = false;
+	std::chrono::steady_clock::time_point deadline_;
 };
 
 //! A channel backed by recorded bytes. For tests and fixture replay.
@@ -66,6 +77,13 @@ public:
 	//! Cap how much a single Recv returns, to exercise fragmented reads.
 	void SetChunkSize(size_t n) {
 		chunk_ = n;
+	}
+	//! Recorded, not enforced: recorded bytes never run late.
+	void SetDeadline(double seconds) override {
+		deadline_seconds_ = seconds;
+	}
+	double deadline_seconds() const {
+		return deadline_seconds_;
 	}
 
 	const Bytes &sent() const {
@@ -87,6 +105,7 @@ private:
 	size_t pos_ = 0;
 	size_t chunk_ = 0;
 	bool closed_ = false;
+	double deadline_seconds_ = 0;
 };
 
 //! Sends and receives whole DIME messages over a Channel.
@@ -104,6 +123,11 @@ public:
 
 	explicit MessageStream(std::shared_ptr<Channel> channel, size_t max_buffer = DEFAULT_MAX_BUFFER)
 		: channel_(std::move(channel)), max_buffer_(max_buffer) {}
+
+	//! See Channel::SetDeadline.
+	void SetDeadline(double seconds) {
+		channel_->SetDeadline(seconds);
+	}
 
 	//! Send one DIME message. `options` carries the negotiation bits: NEGO is
 	//! clear on the first record and set on every later one.

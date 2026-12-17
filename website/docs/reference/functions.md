@@ -56,7 +56,8 @@ account cannot call them.
 xmla_execute(connection, statement [, catalog := ...] [, secret := ...]
              [, types := 'server' | 'text'] [, names := 'short' | 'full']
              [, chunk_column := ...] [, chunk_values := [...]]
-             [, chunk_from := ...] [, chunk_to := ...] [, chunk_size := N])
+             [, chunk_from := ...] [, chunk_to := ...] [, chunk_size := N]
+             [, chunk_parallel := N] [, timeout_after := seconds])
 ```
 
 Sends a read-only analytic statement — DAX for a tabular model, MDX for a cube —
@@ -137,6 +138,8 @@ of one column, and return all the rows as one result.
 | `chunk_values` | The values, in the order to run them. A list of numbers is sent as numbers, a list of dates as dates, anything else as text. Leave it out to use every value the column has. |
 | `chunk_from`, `chunk_to` | Inclusive bounds on the values found when `chunk_values` is left out, compared as text. |
 | `chunk_size` | Values per query. Default 1. |
+| `chunk_parallel` | Queries to run at once, 1 to 16, each on its own connection. Default 1. |
+| `timeout_after` | Seconds any one query may take. See below. Works without `chunk_column` too. |
 
 ```sql
 SELECT * FROM xmla_execute('secret=ssas',
@@ -179,13 +182,41 @@ Things to know:
   has finished, and `EXPLAIN` or `DESCRIBE` runs them all.
 - An error from the server on any chunk fails the statement and is not retried.
   The message names the chunk and how long it ran:
-  `chunk 7 of 9 (202601) failed after 300 s: ...`. A dropped connection is
-  retried once.
+  `chunk 202601 failed after 12 s: ...`. A dropped connection is retried once.
 - Leaving out `chunk_values` uses every value the column has, including ones
   with no data, each of which costs a query. Blank values are skipped, so rows
   whose chunk column is blank are not returned; list the values explicitly if
   you need them. If no value is found within the bounds it is an error.
 - `chunk_from` and `chunk_to` cannot be combined with `chunk_values`.
+
+#### A time limit per query
+
+`timeout_after := 299` stops any single query that has not finished 299 seconds
+after it was sent, by closing its connection, which is what makes the server
+abandon it. Use it to stay under a server-side limit. It is a limit on the whole
+query; the connection's `timeout` option is only a limit on how long the server
+may go without sending anything.
+
+What happens next depends on the chunk:
+
+- A chunk of **several** values is run again as two halves, on a new
+  connection, and those are halved again if need be. So a `chunk_size` that
+  turns out too large costs time, not the run.
+- A chunk of **one** value fails the statement:
+  `chunk 202601 was stopped at the time limit after 299 s`. Chunking cannot make
+  that query fit; the query has to change.
+- Without `chunk_column` the statement simply fails.
+
+#### Running chunks at once
+
+`chunk_parallel := 4` runs up to four chunks at a time. Each worker logs in on
+its own connection and takes the next chunk when it finishes one. Rows still
+come back in chunk order. The first failure stops the run: chunks already
+running finish or reach their time limit, and no new ones start. Cancelling
+the statement works the same way, so with long chunks it can take up to
+`timeout_after` to return.
+
+This puts that many queries on the server at once. Start low.
 
 ## `ATTACH`
 

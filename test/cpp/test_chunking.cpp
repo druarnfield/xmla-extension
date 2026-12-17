@@ -3,6 +3,7 @@
 #include "xmla/chunking.hpp"
 #include "xmla/errors.hpp"
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -145,9 +146,9 @@ TEST_CASE("the column's language must be the statement's") {
 	REQUIRE(LanguageOf("WITH SET x AS {} SELECT x ON 0 FROM [c]") == Language::MDX);
 }
 
-TEST_CASE("a chunk is described by its position and its first and last value") {
-	REQUIRE_EQ(DescribeChunk(1, 9, {"202601"}), std::string("chunk 2 of 9 (202601)"));
-	REQUIRE_EQ(DescribeChunk(0, 3, {"a", "b", "c"}), std::string("chunk 1 of 3 (a .. c)"));
+TEST_CASE("a chunk is described by its first and last value") {
+	REQUIRE_EQ(DescribeChunk({"202601"}), std::string("chunk 202601"));
+	REQUIRE_EQ(DescribeChunk({"a", "b", "c"}), std::string("chunk a .. c (3 values)"));
 }
 
 TEST_CASE("discovery asks for the column's values") {
@@ -239,7 +240,7 @@ TEST_CASE("a server error on a chunk fails the run, names the chunk, and is not 
 					   run);
 		REQUIRE(false);
 	} catch (const ServerError &e) {
-		REQUIRE(Has(e.what(), "chunk 2 of 2 (202602) failed after "));
+		REQUIRE(Has(e.what(), "chunk 202602 failed after "));
 		REQUIRE(Has(e.what(), "The operation was cancelled."));
 	}
 	REQUIRE_EQ(reopened, 0);
@@ -273,7 +274,7 @@ TEST_CASE("a second dropped connection on the same chunk fails the run") {
 		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a"}, 1), run);
 		REQUIRE(false);
 	} catch (const ConnectionError &e) {
-		REQUIRE(Has(e.what(), "chunk 1 of 1 (a) failed after "));
+		REQUIRE(Has(e.what(), "chunk a failed after "));
 	}
 	REQUIRE_EQ(reopened, 1);
 }
@@ -294,4 +295,131 @@ TEST_CASE("before_chunk can cancel the run") {
 		cancelled = std::string(e.what()) == "cancelled";
 	}
 	REQUIRE(cancelled);
+}
+
+// ---- the time limit, splitting, and parallel workers ----
+
+//! A channel that, once its recorded bytes are used up, behaves like a socket
+//! whose deadline passed.
+class TimingOutChannel : public BytesChannel {
+public:
+	Bytes Recv(size_t size) override {
+		if (unread() == 0) {
+			throw TimeoutError("the query ran past its time limit and the connection was closed to stop it");
+		}
+		return BytesChannel::Recv(size);
+	}
+};
+
+//! A session that answers `responses` and then times out.
+static std::unique_ptr<Session> ScriptedThenTimeout(const std::vector<std::string> &responses) {
+	auto chan = std::make_shared<TimingOutChannel>();
+	chan->Queue(PlainResponseWire(kAuth, 0));
+	FakeSealProvider server_side(16, 2888);
+	for (const auto &r : responses) {
+		chan->Queue(SealedResponseWire(server_side, r, 0));
+	}
+	std::unique_ptr<Session> session(new Session(Target(), Credential()));
+	session->Open(chan, std::unique_ptr<GssContext>(new FakeGssContext(1, 16, 2888)));
+	return session;
+}
+
+TEST_CASE("the time limit is set on the channel for a query and cleared after it") {
+	auto chan = std::make_shared<BytesChannel>();
+	chan->Queue(PlainResponseWire(kAuth, 0));
+	FakeSealProvider server_side(16, 2888);
+	chan->Queue(SealedResponseWire(server_side, Doc("<row><City>Leeds</City></row>"), 0));
+	Session session(Target(), Credential());
+	session.Open(chan, std::unique_ptr<GssContext>(new FakeGssContext(1, 16, 2888)));
+	REQUIRE_EQ(chan->deadline_seconds(), 0.0);
+	session.SetQueryTimeout(299);
+	session.Execute("EVALUATE Shop");
+	REQUIRE_EQ(chan->deadline_seconds(), 0.0);
+}
+
+TEST_CASE("a chunk of several values stopped at the time limit is run again as two halves") {
+	// The first server never answers the three-value chunk. The replacement
+	// answers the halves: {a} and then {b, c}.
+	auto session = ScriptedThenTimeout({});
+	int reopened = 0;
+	ChunkRun run;
+	run.timeout_after_seconds = 299;
+	run.reopen = [&reopened]() {
+		reopened++;
+		return Scripted({Doc("<row><City>Leeds</City></row>"), Doc("<row><City>York</City></row>")});
+	};
+	const Rowset rs =
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a", "b", "c"}, 3), run);
+	REQUIRE_EQ(rs.size(), 2u);
+	REQUIRE_EQ(rs.Row(0).At("City"), std::string("Leeds"));
+	REQUIRE_EQ(rs.Row(1).At("City"), std::string("York"));
+	REQUIRE_EQ(reopened, 1);
+}
+
+TEST_CASE("a single value stopped at the time limit fails the run and is not retried") {
+	auto session = ScriptedThenTimeout({});
+	int reopened = 0;
+	ChunkRun run;
+	run.reopen = [&reopened]() {
+		reopened++;
+		return Scripted({});
+	};
+	try {
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"202601"}, 1), run);
+		REQUIRE(false);
+	} catch (const TimeoutError &e) {
+		REQUIRE(Has(e.what(), "chunk 202601 was stopped at the time limit after "));
+	}
+	REQUIRE_EQ(reopened, 0);
+}
+
+TEST_CASE("splitting goes all the way down to the value that is too slow") {
+	// {a, b} times out, then {a} answers and {b} times out on its own.
+	auto session = ScriptedThenTimeout({});
+	ChunkRun run;
+	run.reopen = []() { return ScriptedThenTimeout({Doc("<row><City>Leeds</City></row>")}); };
+	try {
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a", "b"}, 2), run);
+		REQUIRE(false);
+	} catch (const TimeoutError &e) {
+		REQUIRE(Has(e.what(), "chunk b was stopped at the time limit"));
+	}
+}
+
+TEST_CASE("parallel workers each use their own session and every chunk is run once") {
+	const std::string one = Doc("<row><City>Leeds</City></row>");
+	const std::vector<std::string> plenty(8, one);
+	for (int round = 0; round < 20; round++) {
+		auto session = Scripted(plenty);
+		std::atomic<int> reopened(0);
+		std::atomic<int> started(0);
+		ChunkRun run;
+		run.parallel = 4;
+		run.reopen = [&reopened, &plenty]() {
+			reopened++;
+			return Scripted(plenty);
+		};
+		run.before_chunk = [&started]() { started++; };
+		const Rowset rs = ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT,
+										 GroupValues({"a", "b", "c", "d", "e", "f", "g", "h"}, 1), run);
+		REQUIRE_EQ(rs.size(), 8u);
+		REQUIRE_EQ(started.load(), 8);
+		REQUIRE(reopened.load() <= 3);
+	}
+}
+
+TEST_CASE("with parallel workers the first failure stops the run and is the one reported") {
+	const std::string one = Doc("<row><City>Leeds</City></row>");
+	auto session = Scripted({one, kFault});
+	ChunkRun run;
+	run.parallel = 3;
+	run.reopen = [&one]() { return Scripted({one, one, one, one, one, one}); };
+	bool failed = false;
+	try {
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT,
+					   GroupValues({"a", "b", "c", "d", "e", "f"}, 1), run);
+	} catch (const ServerError &e) {
+		failed = Has(e.what(), "The operation was cancelled.");
+	}
+	REQUIRE(failed);
 }

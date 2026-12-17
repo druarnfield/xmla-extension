@@ -142,6 +142,21 @@ SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column :=
 ----
 the statement is DAX
 
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_parallel := 4);
+----
+need chunk_column
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column := 'Shop[City]', chunk_values := ['Leeds'], chunk_parallel := 0);
+----
+chunk_parallel must be between 1 and 16
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', timeout_after := 0);
+----
+timeout_after must be
+
 # A port outside range is refused, not silently truncated: atoi would turn 65538
 # into port 2.
 statement error

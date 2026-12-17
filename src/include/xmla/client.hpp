@@ -209,6 +209,14 @@ public:
 	std::unique_ptr<RowCursor> ExecuteCursor(const std::string &statement, const std::string &catalog = std::string(),
 											 size_t parser_limit = RowCursor::DEFAULT_PARSER_LIMIT);
 
+	//! Limit every later Discover and Execute to `seconds` from request to last
+	//! byte. Past it the connection is closed, which stops the query on the
+	//! server, and TimeoutError is thrown; the session cannot be used again.
+	//! Zero or less means no limit beyond the connection's own timeout.
+	void SetQueryTimeout(double seconds) {
+		query_timeout_seconds_ = seconds;
+	}
+
 	State state() const {
 		return state_;
 	}
@@ -239,6 +247,7 @@ private:
 	Scrubber scrub_;
 	std::string session_id_;
 	bool first_record_ = true;
+	double query_timeout_seconds_ = 0;
 };
 
 }  // namespace xmla

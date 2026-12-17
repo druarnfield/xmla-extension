@@ -305,10 +305,13 @@ std::string XmlaConnectionParams::Resolve(ClientContext &context) {
 	throw IOException(message);
 }
 
-std::unique_ptr<xmla::Session> OpenSession(ClientContext &context, XmlaConnectionParams params) {
-	// The password lives for the duration of this function and no longer. It is
-	// handed to GssContext::Create, which passes it to the security layer without
-	// retaining it, and is never placed on the Session.
+std::function<std::unique_ptr<xmla::Session>()> SessionFactory(ClientContext &context,
+															   XmlaConnectionParams params) {
+	// The secret is read once, here, on the calling thread. What comes back
+	// needs nothing from the ClientContext, so it can open a session from a
+	// worker thread. It holds the password for as long as the caller keeps it,
+	// which is the price of being able to log in again: keep it no longer than
+	// the statement that needs it. The password is never placed on the Session.
 	const std::string password = params.Resolve(context);
 	if (getenv("XMLA_DEBUG")) {
 		// SHAPES ONLY, never values (constitution I). This exists because the
@@ -319,11 +322,16 @@ std::unique_ptr<xmla::Session> OpenSession(ClientContext &context, XmlaConnectio
 		fprintf(stderr, "[xmla] mechanism=%s principal_set=%d password_len=%zu port=%u\n", params.mechanism.c_str(),
 				params.user.empty() ? 0 : 1, password.size(), static_cast<unsigned>(params.port));
 	}
+	return [params, password]() {
+		std::unique_ptr<xmla::Session> session(new xmla::Session(params.Target(), params.Credential()));
+		auto gss = xmla::GssContext::Create(params.Credential(), params.host, params.port, password);
+		session->Open(nullptr, std::move(gss));
+		return session;
+	};
+}
 
-	auto session = make_uniq<xmla::Session>(params.Target(), params.Credential());
-	auto gss = xmla::GssContext::Create(params.Credential(), params.host, params.port, password);
-	session->Open(nullptr, std::move(gss));
-	return session;
+std::unique_ptr<xmla::Session> OpenSession(ClientContext &context, XmlaConnectionParams params) {
+	return SessionFactory(context, std::move(params))();
 }
 
 }  // namespace duckdb

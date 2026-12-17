@@ -61,23 +61,37 @@ std::string BuildChunkStatement(const std::string &statement, const ChunkColumn 
 //! The DAX query that lists a column's values.
 std::string DiscoveryStatement(const ChunkColumn &column);
 
-//! "chunk 2 of 9 (202601)" or "chunk 2 of 9 (202601 .. 202603)".
-std::string DescribeChunk(size_t index, size_t total, const std::vector<std::string> &values);
+//! "chunk 202601" or "chunk 202601 .. 202603 (3 values)".
+std::string DescribeChunk(const std::vector<std::string> &values);
 
 //! What ExecuteChunked needs from its caller.
 struct ChunkRun {
-	//! Opens a new authenticated session, to replace one whose connection dropped.
+	//! Opens a new authenticated session: to replace one whose connection
+	//! dropped or was closed at the time limit, and one for each extra worker.
+	//! Called from worker threads, one call at a time. Must not need anything
+	//! that belongs to the calling thread.
 	std::function<std::unique_ptr<Session>()> reopen;
-	//! Called before every chunk. Throw to cancel the run.
+	//! Called before every chunk, on the thread that will run it. Throw to
+	//! cancel the run.
 	std::function<void()> before_chunk;
-	//! A connection failure after this many seconds is a timeout and is not retried.
+	//! A connection failure after this many seconds is the connection's own
+	//! timeout and is not retried.
 	double no_retry_after_seconds = 0;
+	//! Stop any one query after this many seconds by closing its connection.
+	//! Zero means no limit. A chunk of several values stopped this way is run
+	//! again as two halves; a chunk of one value fails the run.
+	double timeout_after_seconds = 0;
+	//! How many chunks to run at once, each on its own session. Needs `reopen`.
+	size_t parallel = 1;
 };
 
-//! Run one statement as several queries on `session`, one per group of values,
-//! and return the rows of all of them. A connection failure is retried once on
-//! a new session, which replaces `session`. Any failure is rethrown as the same
-//! error class with the chunk and its running time in front of the message.
+//! Run one statement as several queries, one per group of values, and return
+//! the rows of all of them in the order of the groups. `session` runs chunks on
+//! the calling thread; with run.parallel above 1, further sessions run others
+//! at the same time. A connection failure is retried once on a new session. A
+//! chunk stopped at the time limit is split, see ChunkRun. The first failure
+//! stops the run and is rethrown as the same error class with the chunk and its
+//! running time in front of the message.
 Rowset ExecuteChunked(std::unique_ptr<Session> &session, const std::string &statement, const std::string &catalog,
 					  const ChunkColumn &column, LiteralKind kind,
 					  const std::vector<std::vector<std::string>> &groups, const ChunkRun &run);

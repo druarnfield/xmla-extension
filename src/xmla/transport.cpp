@@ -153,12 +153,43 @@ void SocketChannel::Send(const Bytes &data) {
 	}
 }
 
+void SocketChannel::SetDeadline(double seconds) {
+	has_deadline_ = seconds > 0;
+	if (has_deadline_) {
+		deadline_ = std::chrono::steady_clock::now() +
+					std::chrono::milliseconds(static_cast<long long>(seconds * 1000.0));
+	}
+}
+
 Bytes SocketChannel::Recv(size_t size) {
 	if (fd_ < 0) {
 		throw ConnectionError("receive on a closed connection");
 	}
 	Bytes buf(size);
 	for (;;) {
+		if (has_deadline_) {
+			// Wait for data no longer than the deadline allows. Closing the
+			// socket is what makes the server abandon the query, so it is done
+			// here and not left to whoever catches the error.
+			const auto now = std::chrono::steady_clock::now();
+			const long long remaining =
+				now >= deadline_ ? 0 : std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - now).count();
+			struct pollfd pfd;
+			pfd.fd = fd_;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			const int ready = remaining > 0 ? ::poll(&pfd, 1, static_cast<int>(remaining > 60000 ? 60000 : remaining)) : 0;
+			if (ready < 0 && errno == EINTR) {
+				continue;
+			}
+			if (ready == 0) {
+				if (remaining > 60000) {
+					continue;  // a slice of a long wait, not the deadline
+				}
+				Close();
+				throw TimeoutError("the query ran past its time limit and the connection was closed to stop it");
+			}
+		}
 		const ssize_t n = ::recv(fd_, buf.data(), size, 0);
 		if (n < 0) {
 			if (errno == EINTR) {

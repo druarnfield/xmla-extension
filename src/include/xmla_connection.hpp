@@ -6,6 +6,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include <functional>
 #include "duckdb.hpp"
 #include "xmla/client.hpp"
 #include "xmla/errors.hpp"
@@ -80,6 +81,11 @@ private:
 
 //! Open an authenticated session. The password is read here and dropped here.
 std::unique_ptr<xmla::Session> OpenSession(ClientContext &context, XmlaConnectionParams params);
+
+//! Something that opens an authenticated session each time it is called, from
+//! any thread. The secret is resolved once, in this call. The result holds the
+//! password until it is destroyed, so keep it only for the statement in hand.
+std::function<std::unique_ptr<xmla::Session>()> SessionFactory(ClientContext &context, XmlaConnectionParams params);
 
 //! Translate a protocol-layer failure into the DuckDB exception that matches it.
 //!
