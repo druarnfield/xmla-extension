@@ -26,7 +26,7 @@ namespace {
 //! catalog before it asks for anything.
 struct XmlaBindData : public TableFunctionData {
 	xmla::Rowset rowset;
-	//! The type of each output column. All VARCHAR unless types := 'server'.
+	//! The type of each output column. All VARCHAR with types := 'text'.
 	vector<LogicalType> types;
 	//! Whether any column is something other than VARCHAR.
 	bool typed = false;
@@ -41,8 +41,8 @@ struct XmlaGlobalState : public GlobalTableFunctionState {
 
 //! How the caller asked for the result to be shaped.
 struct XmlaShape {
-	bool server_types = false;
-	bool short_names = false;
+	bool server_types = true;
+	bool short_names = true;
 };
 
 XmlaShape ShapeFrom(TableFunctionBindInput &input) {
@@ -57,15 +57,15 @@ XmlaShape ShapeFrom(TableFunctionBindInput &input) {
 		}
 		const auto value = StringUtil::Lower(StringValue::Get(named.second));
 		if (key == "types") {
-			if (value == "server") {
-				shape.server_types = true;
-			} else if (value != "text") {
+			if (value == "text") {
+				shape.server_types = false;
+			} else if (value != "server") {
 				throw BinderException("xmla: types must be 'text' or 'server', not '%s'", value);
 			}
 		} else {
-			if (value == "short") {
-				shape.short_names = true;
-			} else if (value != "full") {
+			if (value == "full") {
+				shape.short_names = false;
+			} else if (value != "short") {
 				throw BinderException("xmla: names must be 'full' or 'short', not '%s'", value);
 			}
 		}
@@ -133,10 +133,10 @@ LogicalType TypeForXsd(const std::string &xsd) {
 //! Columns come from the rowset's own column list: the server's declared
 //! order when the response carries a schema block, first-seen order otherwise.
 //!
-//! All VARCHAR and named exactly as the server names them unless the caller
-//! asks otherwise. types := 'server' uses the type the response itself gives
-//! each column (xmla::RowStreamParser::column_types) - never a guess from the
-//! values. names := 'short' applies xmla::ShortColumnNames.
+//! By default each column has the type the response itself gives it
+//! (xmla::RowStreamParser::column_types) - never a guess from the values - and
+//! a short name (xmla::ShortColumnNames). types := 'text' makes every column
+//! VARCHAR; names := 'full' keeps the server's names.
 void DescribeRowset(XmlaBindData &bind, const XmlaShape &shape, vector<LogicalType> &types,
 					vector<Identifier> &names) {
 	const auto &rowset = bind.rowset;
@@ -350,7 +350,7 @@ void Scan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 		if (!VectorOperations::TryCast(context, state.text.data[col], output.data[col], count, &error)) {
 			throw ConversionException(
 				"xmla: the server reports column \"%s\" as %s but a value in it does not convert: %s. "
-				"Use types := 'text' to read every column as text.",
+				"Pass types := 'text' to read every column as text.",
 				rowset.columns[col], rowset.column_types[col], error);
 		}
 	}

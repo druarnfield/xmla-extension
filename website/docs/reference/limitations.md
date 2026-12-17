@@ -41,11 +41,15 @@ formatting, which need not match the rendering XMLA puts in the rowset — and a
 mismatch **drops rows** DuckDB would have kept, which is the one failure mode
 that is silent. A loud DAX error is bad; a quietly short answer is worse.
 
-## Every column is VARCHAR
+## Every column of an attached table is VARCHAR
 
 For the same reason: the rowset that is supposed to report a column's type
 reports `WSTR` for all of them. `DISCOVER_CSDL_METADATA`, which a reader *can*
 call, is the candidate for a real type mapping.
+
+This applies to tables reached through `ATTACH`. `xmla_execute` and
+`xmla_discover` do type their columns, from what the response itself reports;
+see [Functions](functions.md#column-types-and-names).
 
 ## Limit pushdown is not expressible
 

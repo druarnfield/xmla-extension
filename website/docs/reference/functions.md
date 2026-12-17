@@ -54,7 +54,7 @@ account cannot call them.
 
 ```sql
 xmla_execute(connection, statement [, catalog := ...] [, secret := ...]
-             [, types := 'text' | 'server'] [, names := 'full' | 'short'])
+             [, types := 'server' | 'text'] [, names := 'short' | 'full'])
 ```
 
 Sends a read-only analytic statement — DAX for a tabular model, MDX for a cube —
@@ -74,14 +74,15 @@ SSMS sends semicolon-separated MDX as a single `Execute`.
 
 ### Column types and names
 
-By default every column is `VARCHAR` and is named exactly as the server names
-it. Two optional parameters change that. `xmla_discover` takes them too.
+Two optional parameters control how the result is shaped. `xmla_discover`
+takes them too.
 
-`types := 'server'` gives each column the type the response itself reports: the
-type declared in the response's schema block, or, for a column the schema leaves
-untyped (an MDX measure), the `xsi:type` its values carry. Nothing is guessed
-from the values. A column the server calls a string stays `VARCHAR`, even if it
-holds only digits.
+`types := 'server'` (the default) gives each column the type the response
+itself reports: the type declared in the response's schema block, or, for a
+column the schema leaves untyped (an MDX measure), the `xsi:type` its values
+carry. Nothing is guessed from the values. A column the server calls a string
+stays `VARCHAR`, even if it holds only digits. `types := 'text'` returns every
+column as `VARCHAR`, exactly as sent.
 
 | Server type | DuckDB type |
 |---|---|
@@ -99,7 +100,8 @@ When the values of an untyped column disagree, integers widen to `BIGINT`, mixed
 numbers to `DOUBLE`, and anything else falls back to `VARCHAR`. A value that
 does not convert to its column's type is an error that names the column.
 
-`names := 'short'` shortens the names:
+`names := 'short'` (the default) shortens the names; `names := 'full'` keeps
+the server's:
 
 | Server name | Short name |
 |---|---|
@@ -112,9 +114,10 @@ Short names that would collide are qualified with what was in front
 (`Dim_Level`, `Table_Column`), then numbered (`Name_2`) if still not unique.
 
 ```sql
+-- the raw result: all text, the server's own column names
 SELECT * FROM xmla_execute('secret=ssas', 'EVALUATE TOPN(10, Sales)',
                            catalog := 'My Model',
-                           types := 'server', names := 'short');
+                           types := 'text', names := 'full');
 ```
 
 Columns come back in the order the server declares them, and a column no row has
