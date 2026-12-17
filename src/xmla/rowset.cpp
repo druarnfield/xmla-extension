@@ -891,6 +891,22 @@ std::string DescribeResponseShape(const std::string &text) {
 
 Fault FindFault(const std::string &text) {
 	Fault fault;
+	// An error can also arrive INSIDE an otherwise normal response, with no SOAP
+	// Fault at all:
+	//   <root ...:empty><Exception xmlns="...:exception"/>
+	//     <Messages xmlns="...:exception"><Error ErrorCode=".." Description=".."/></Messages></root>
+	// The server does this when a statement fails after it has begun answering -
+	// an MDX query whose set grows too large, for one. Read as a rowset that is
+	// zero rows and no columns, which is indistinguishable from "no data".
+	if (text.find("xml-analysis:exception") != std::string::npos) {
+		std::string description;
+		if (FindAttribute(text, "Error", "Description", description)) {
+			fault.present = true;
+			fault.message = description;
+			FindAttribute(text, "Error", "ErrorCode", fault.code);
+			return fault;
+		}
+	}
 	// Cheap reject first: a fault is rare and this runs on every response.
 	if (text.find("Fault") == std::string::npos && text.find("faultcode") == std::string::npos) {
 		return fault;

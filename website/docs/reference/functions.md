@@ -155,7 +155,10 @@ restriction is added for you:
   `EVALUATE` is refused.
 - **MDX:** the cube in `FROM` is replaced by a subselect over the chunk's
   members. A subselect is not always the same as a filter: a calculated member
-  that looks outside the current selection can give a different number.
+  that looks outside the current selection can give a different number, and a
+  large cross join that the server handles when a member is written on the axis
+  can fail under a subselect ("cannot operate on a set with more than
+  4,294,967,296 tuples"). For such a query use the placeholder.
 - **Placeholder:** if the statement contains `{{chunk}}`, the values are written
   there and nothing is wrapped: `'Table'[Column] IN {{chunk}}` in DAX, or
   `{{chunk}} ON ROWS` in MDX, where it becomes a set of members.

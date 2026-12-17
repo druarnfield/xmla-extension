@@ -609,3 +609,37 @@ TEST_CASE("a rowset that HAS rows is never mistaken for a cellset") {
 	}
 	REQUIRE_EQ(seen, 3);
 }
+
+TEST_CASE("an error inside the response body raises Server, on Execute and on a cursor") {
+	const char *inline_error =
+		"<Envelope><Body><ExecuteResponse><return>"
+		"<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:empty\">"
+		"<Exception xmlns=\"urn:schemas-microsoft-com:xml-analysis:exception\"/>"
+		"<Messages xmlns=\"urn:schemas-microsoft-com:xml-analysis:exception\">"
+		"<Error ErrorCode=\"1\" Description=\"The set is too large.\"/></Messages>"
+		"</root></return></ExecuteResponse></Body></Envelope>";
+	auto chan = std::make_shared<BytesChannel>();
+	chan->Queue(PlainResponseWire(kAuthResponse, 0));
+	FakeSealProvider server_side(16, 2888);
+	chan->Queue(SealedResponseWire(server_side, inline_error, 0));
+	chan->Queue(SealedResponseWire(server_side, inline_error, 0));
+
+	Session session(Target(), Credential());
+	session.Open(chan, std::unique_ptr<GssContext>(new FakeGssContext(1, 16, 2888)));
+	try {
+		session.Execute("EVALUATE Shop");
+		REQUIRE(false);
+	} catch (const ServerError &e) {
+		REQUIRE(std::string(e.what()).find("The set is too large.") != std::string::npos);
+	}
+	bool raised = false;
+	try {
+		auto cursor = session.ExecuteCursor("EVALUATE Shop");
+		std::vector<Cell> row;
+		while (cursor->Next(row)) {
+		}
+	} catch (const ServerError &) {
+		raised = true;
+	}
+	REQUIRE(raised);
+}

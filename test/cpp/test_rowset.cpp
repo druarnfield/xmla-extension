@@ -693,3 +693,29 @@ TEST_CASE("short names that collide are qualified, then numbered") {
 	REQUIRE_EQ(out[7], std::string("Cal_Fiscal_Year"));
 	REQUIRE_EQ(out[8], std::string("Cal_Plain_Year"));
 }
+
+TEST_CASE("an error reported inside the response body is a fault, not an empty rowset") {
+	const std::string doc =
+		"<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body>"
+		"<ExecuteResponse xmlns=\"urn:schemas-microsoft-com:xml-analysis\"><return>"
+		"<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:empty\">"
+		"<Exception xmlns=\"urn:schemas-microsoft-com:xml-analysis:exception\"/>"
+		"<Messages xmlns=\"urn:schemas-microsoft-com:xml-analysis:exception\">"
+		"<Error ErrorCode=\"3238658208\" Description=\"The set is too large &amp; cannot be used.\" "
+		"Source=\"Microsoft Analysis Services\" HelpFile=\"\"/></Messages></root></return>"
+		"</ExecuteResponse></soap:Body></soap:Envelope>";
+	const Fault fault = FindFault(doc);
+	REQUIRE(fault.present);
+	REQUIRE_EQ(fault.message, std::string("The set is too large & cannot be used."));
+	REQUIRE_EQ(fault.code, std::string("3238658208"));
+}
+
+TEST_CASE("a warning in the response body, or a column called Error, is not a fault") {
+	const std::string warned =
+		"<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:rowset\">"
+		"<Messages xmlns=\"urn:schemas-microsoft-com:xml-analysis:exception\">"
+		"<Warning WarningCode=\"1\" Description=\"something minor\"/></Messages>"
+		"<row><Error>text</Error></row></root>";
+	REQUIRE(!FindFault(warned).present);
+	REQUIRE_EQ(ParseRowset(warned).size(), 1u);
+}
