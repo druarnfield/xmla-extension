@@ -54,7 +54,9 @@ account cannot call them.
 
 ```sql
 xmla_execute(connection, statement [, catalog := ...] [, secret := ...]
-             [, types := 'server' | 'text'] [, names := 'short' | 'full'])
+             [, types := 'server' | 'text'] [, names := 'short' | 'full']
+             [, chunk_column := ...] [, chunk_values := [...]]
+             [, chunk_from := ...] [, chunk_to := ...] [, chunk_size := N])
 ```
 
 Sends a read-only analytic statement — DAX for a tabular model, MDX for a cube —
@@ -122,6 +124,65 @@ SELECT * FROM xmla_execute('secret=ssas', 'EVALUATE TOPN(10, Sales)',
 
 Columns come back in the order the server declares them, and a column no row has
 a value for is still present (all `NULL`).
+
+### Splitting a statement into chunks
+
+A server may cancel a query that runs too long. `chunk_column` makes
+`xmla_execute` send the statement several times, each restricted to some values
+of one column, and return all the rows as one result.
+
+| Argument | Meaning |
+|---|---|
+| `chunk_column` | The column to split on: `'Table'[Column]` for a DAX statement, `[Dimension].[Hierarchy]` for MDX. |
+| `chunk_values` | The values, in the order to run them. A list of numbers is sent as numbers, a list of dates as dates, anything else as text. Leave it out to use every value the column has. |
+| `chunk_from`, `chunk_to` | Inclusive bounds on the values found when `chunk_values` is left out, compared as text. |
+| `chunk_size` | Values per query. Default 1. |
+
+```sql
+SELECT * FROM xmla_execute('secret=ssas',
+    'EVALUATE SUMMARIZECOLUMNS(''Calendar''[Month Key], ''Shop''[City], "Units", [Units])',
+    catalog := 'Sales',
+    chunk_column := '''Calendar''[Month Key]',
+    chunk_from := '202507', chunk_to := '202603');
+```
+
+Write the statement as a normal query with no filter on the chunk column. The
+restriction is added for you:
+
+- **DAX:** the table expression after `EVALUATE` is wrapped in
+  `CALCULATETABLE(..., 'Table'[Column] IN {values})`. A `DEFINE` block and a
+  trailing `ORDER BY` stay where they are. A statement with more than one
+  `EVALUATE` is refused.
+- **MDX:** the cube in `FROM` is replaced by a subselect over the chunk's
+  members. A subselect is not always the same as a filter: a calculated member
+  that looks outside the current selection can give a different number.
+- **Placeholder:** if the statement contains `{{chunk}}`, the values are written
+  there and nothing is wrapped: `'Table'[Column] IN {{chunk}}` in DAX, or
+  `{{chunk}} ON ROWS` in MDX, where it becomes a set of members.
+
+A list computed in SQL is passed through a variable, because table function
+arguments must be constants:
+
+```sql
+SET VARIABLE months = (SELECT list(m) FROM my_months);
+SELECT * FROM xmla_execute('secret=ssas', '...', chunk_column := 'Calendar[Month Key]',
+                           chunk_values := getvariable('months'));
+```
+
+Things to know:
+
+- All chunks run on one connection, one after another, when the query is
+  planned. Rows come back in chunk order. Nothing is returned until every chunk
+  has finished, and `EXPLAIN` or `DESCRIBE` runs them all.
+- An error from the server on any chunk fails the statement and is not retried.
+  The message names the chunk and how long it ran:
+  `chunk 7 of 9 (202601) failed after 300 s: ...`. A dropped connection is
+  retried once.
+- Leaving out `chunk_values` uses every value the column has, including ones
+  with no data, each of which costs a query. Blank values are skipped, so rows
+  whose chunk column is blank are not returned; list the values explicitly if
+  you need them. If no value is found within the bounds it is an error.
+- `chunk_from` and `chunk_to` cannot be combined with `chunk_values`.
 
 ## `ATTACH`
 
