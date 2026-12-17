@@ -498,12 +498,23 @@ Rowset ParseRowset(const std::string &text) {
 	// One scanner, two entry points. Everything this function used to do inline
 	// now lives in RowStreamParser, so the streaming path and the whole-document
 	// path cannot disagree about what a row is.
+	//
+	// Fed in slices, the way the streaming path feeds it. Next() compacts the
+	// parser's buffer before every row, so handing it the whole document made
+	// each row cost a move of everything after it: quadratic in the size of the
+	// response.
+	static const size_t SLICE = 64 * 1024;
 	RowStreamParser parser;
-	parser.Append(text);
-	parser.Finish();
-
 	Rowset out;
 	std::vector<Cell> row;
+	for (size_t offset = 0; offset < text.size(); offset += SLICE) {
+		const size_t n = text.size() - offset < SLICE ? text.size() - offset : SLICE;
+		parser.Append(text.data() + offset, n);
+		while (parser.Next(row)) {
+			out.AppendRow(std::move(row));
+		}
+	}
+	parser.Finish();
 	while (parser.Next(row)) {
 		out.AppendRow(std::move(row));
 	}

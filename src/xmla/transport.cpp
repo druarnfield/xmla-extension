@@ -273,25 +273,33 @@ void MessageStream::AbandonMessage() {
 }
 
 Bytes MessageStream::ReceiveMessage() {
+	// One record at a time, each decoded once. This used to call
+	// DecodeMessageAt on the whole buffer after every Fill(), which re-decoded
+	// and re-copied every record already received each time 64 KiB more
+	// arrived: quadratic in the size of the response.
+	Bytes payload;
 	for (;;) {
-		bool complete = false;
-		dime::DecodedMessage parsed;
-		try {
-			parsed = dime::DecodeMessageAt(buffer_.data(), buffer_.size(), 0);
-			complete = true;
-		} catch (const IncompleteMessage &) {
-			// Not enough bytes yet. Every OTHER ProtocolError is malformed input
-			// and propagates - discriminating on message text got this wrong for
-			// chunked messages split at a record boundary.
-			complete = false;
+		Bytes part;
+		bool more = false;
+		ReceiveRecord(part, more);
+		if (payload.empty()) {
+			payload.swap(part);
+		} else {
+			payload.insert(payload.end(), part.begin(), part.end());
 		}
-		if (complete) {
-			buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<long>(parsed.next_offset));
-			dime::CheckNegotiated(parsed.options, parsed.content_type);
-			return parsed.payload;
+		if (!more) {
+			return payload;
 		}
-
-		Fill();
+		// The same bound Fill() puts on an undecoded message, kept on the
+		// decoded one now that records no longer wait in the buffer.
+		if (payload.size() > max_buffer_) {
+			in_message_ = false;
+			desynchronised_ = true;
+			buffer_.clear();
+			throw ProtocolError("buffered " + std::to_string(payload.size()) +
+								" bytes without a complete DIME message (limit " + std::to_string(max_buffer_) +
+								"); the peer never set ME, or the stream is desynchronised");
+		}
 	}
 }
 

@@ -93,3 +93,42 @@ TEST_CASE("the first record sends NEGO clear and a later one sets it") {
 	stream2.SendMessage(Str("<A/>"), dime::OptionsNegotiated());
 	REQUIRE_EQ(chan2->sent()[dime::HEADER_LEN], dime::OPT_NEGO);
 }
+
+TEST_CASE("a message of many records read in small pieces arrives whole, and so does the next one") {
+	// ReceiveMessage used to decode the whole buffer again after every read. It
+	// now takes one record at a time, so what matters is that the records are
+	// joined in order and that the stream is left ready for another message.
+	auto encode = [](size_t records, char fill) {
+		Bytes wire;
+		for (size_t i = 0; i < records; i++) {
+			dime::Record r;
+			r.data = Bytes(1000 + i, static_cast<uint8_t>(fill + static_cast<char>(i % 3)));
+			r.mb = (i == 0);
+			r.me = (i + 1 == records);
+			const Bytes e = r.Encode();
+			wire.insert(wire.end(), e.begin(), e.end());
+		}
+		return wire;
+	};
+	Bytes wire = encode(40, 'a');
+	const Bytes second = encode(3, 'x');
+	wire.insert(wire.end(), second.begin(), second.end());
+
+	auto chan = std::make_shared<BytesChannel>(wire);
+	chan->SetChunkSize(7);
+	MessageStream stream(chan);
+
+	const Bytes first_payload = stream.ReceiveMessage();
+	size_t expected = 0;
+	for (size_t i = 0; i < 40; i++) {
+		expected += 1000 + i;
+	}
+	REQUIRE_EQ(first_payload.size(), expected);
+	REQUIRE_EQ(first_payload[0], static_cast<uint8_t>('a'));
+	REQUIRE_EQ(first_payload[1000], static_cast<uint8_t>('b'));
+	REQUIRE_EQ(first_payload[expected - 1], static_cast<uint8_t>('a' + (39 % 3)));
+
+	const Bytes second_payload = stream.ReceiveMessage();
+	REQUIRE_EQ(second_payload.size(), static_cast<size_t>(1000 + 1001 + 1002));
+	REQUIRE_EQ(second_payload[0], static_cast<uint8_t>('x'));
+}

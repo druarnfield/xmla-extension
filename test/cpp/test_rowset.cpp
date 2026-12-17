@@ -516,3 +516,33 @@ TEST_CASE("HasElement sees a self-closing element; FindElementText does not") {
 	REQUIRE(!HasElement(shortform, "Nope"));
 	REQUIRE(!FindElementText(shortform, "Nope", text));
 }
+
+TEST_CASE("a document far larger than one parser slice parses to the same rows") {
+	// ParseRowset feeds the parser in 64 KiB slices. Rows, tags and values all
+	// straddle slice boundaries here, and a column that first appears in the
+	// last row must still reach the union.
+	std::string xml = "<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:rowset\">";
+	const size_t rows = 5000;
+	for (size_t i = 0; i < rows; i++) {
+		xml += "<row><_x005B_Dim_x005D_._x005B_Code_x005D_>" + std::to_string(i) + "</_x005B_Dim_x005D_._x005B_Code_x005D_>";
+		if (i % 2 == 0) {
+			xml += "<Amount>1.5E3 &amp; more</Amount>";
+		}
+		if (i + 1 == rows) {
+			xml += "<Late>only here</Late>";
+		}
+		xml += "</row>";
+	}
+	xml += "</root>";
+	REQUIRE(xml.size() > 3 * 64 * 1024);
+
+	const Rowset out = ParseRowset(xml);
+	REQUIRE_EQ(out.size(), rows);
+	REQUIRE_EQ(out.columns.size(), static_cast<size_t>(3));
+	REQUIRE_EQ(out.columns[0], std::string("[Dim].[Code]"));
+	REQUIRE_EQ(out.Row(0).At("[Dim].[Code]"), std::string("0"));
+	REQUIRE_EQ(out.Row(0).At("Amount"), std::string("1.5E3 & more"));
+	REQUIRE(out.Row(1).Find("Amount") == nullptr);
+	REQUIRE_EQ(out.Row(rows - 1).At("[Dim].[Code]"), std::to_string(rows - 1));
+	REQUIRE_EQ(out.Row(rows - 1).At("Late"), std::string("only here"));
+}
