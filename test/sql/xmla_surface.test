@@ -106,6 +106,42 @@ SELECT * FROM xmla_discover('host=example.invalid', 'DBSCHEMA_CATALOGS', names :
 ----
 names must be 'full' or 'short'
 
+# Chunk arguments are checked at bind, before any connection is attempted.
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_size := 2);
+----
+need chunk_column
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column := 'not a column');
+----
+chunk_column must be
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column := 'Shop[City]', chunk_values := []);
+----
+chunk_values is empty
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column := 'Shop[City]', chunk_values := 'Leeds');
+----
+chunk_values must be a list
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column := 'Shop[City]', chunk_values := ['Leeds'], chunk_from := 'A');
+----
+apply to discovered values
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column := 'Shop[City]', chunk_values := ['Leeds'], chunk_size := 0);
+----
+chunk_size must be 1 or more
+
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', chunk_column := '[Shop].[City]', chunk_values := ['Leeds']);
+----
+the statement is DAX
+
 # A port outside range is refused, not silently truncated: atoi would turn 65538
 # into port 2.
 statement error

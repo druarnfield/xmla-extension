@@ -3,6 +3,7 @@
 #include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "xmla/chunking.hpp"
 #include "xmla/envelopes.hpp"
 #include "xmla/errors.hpp"
 #include "xmla_connection.hpp"
@@ -71,6 +72,147 @@ XmlaShape ShapeFrom(TableFunctionBindInput &input) {
 		}
 	}
 	return shape;
+}
+
+//! The chunk arguments of one xmla_execute call.
+struct XmlaChunking {
+	bool enabled = false;
+	xmla::chunking::ChunkColumn column;
+	//! True when the caller gave chunk_values; false means discover them.
+	bool has_values = false;
+	std::vector<std::string> values;
+	xmla::chunking::LiteralKind kind = xmla::chunking::LiteralKind::TEXT;
+	std::string from;
+	std::string to;
+	idx_t size = 1;
+};
+
+//! How a value of this SQL type is written into a query.
+xmla::chunking::LiteralKind KindForType(const LogicalType &type) {
+	if (type.IsNumeric()) {
+		return xmla::chunking::LiteralKind::NUMBER;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+		return xmla::chunking::LiteralKind::DATE;
+	default:
+		return xmla::chunking::LiteralKind::TEXT;
+	}
+}
+
+//! How a value of this server type is written into a query.
+xmla::chunking::LiteralKind KindForXsd(const std::string &xsd) {
+	if (xsd == "dateTime" || xsd == "date") {
+		return xmla::chunking::LiteralKind::DATE;
+	}
+	static const char *const kNumbers[] = {"byte", "short", "int", "long", "integer", "unsignedByte",
+										   "unsignedShort", "unsignedInt", "unsignedLong", "double", "float",
+										   "decimal"};
+	for (const auto *number : kNumbers) {
+		if (xsd == number) {
+			return xmla::chunking::LiteralKind::NUMBER;
+		}
+	}
+	return xmla::chunking::LiteralKind::TEXT;
+}
+
+XmlaChunking ChunkingFrom(TableFunctionBindInput &input) {
+	XmlaChunking chunking;
+	bool any_other = false;
+	for (const auto &named : input.named_parameters) {
+		if (named.second.IsNull()) {
+			continue;
+		}
+		const auto key = StringUtil::Lower(named.first.GetIdentifierName());
+		if (key == "chunk_column") {
+			chunking.enabled = true;
+			try {
+				chunking.column = xmla::chunking::ParseChunkColumn(StringValue::Get(named.second));
+			} catch (const xmla::XmlaError &error) {
+				throw BinderException("xmla: %s", error.what());
+			}
+		} else if (key == "chunk_values") {
+			any_other = true;
+			if (named.second.type().id() != LogicalTypeId::LIST) {
+				throw BinderException("xmla: chunk_values must be a list, such as ['202601', '202602']");
+			}
+			chunking.has_values = true;
+			chunking.kind = KindForType(ListType::GetChildType(named.second.type()));
+			for (const auto &child : ListValue::GetChildren(named.second)) {
+				if (child.IsNull()) {
+					throw BinderException("xmla: chunk_values must not contain NULL");
+				}
+				chunking.values.push_back(child.ToString());
+			}
+			if (chunking.values.empty()) {
+				throw BinderException("xmla: chunk_values is empty; leave it out to discover the values");
+			}
+		} else if (key == "chunk_from") {
+			any_other = true;
+			chunking.from = StringValue::Get(named.second);
+		} else if (key == "chunk_to") {
+			any_other = true;
+			chunking.to = StringValue::Get(named.second);
+		} else if (key == "chunk_size") {
+			any_other = true;
+			const auto size = named.second.GetValue<int64_t>();
+			if (size < 1) {
+				throw BinderException("xmla: chunk_size must be 1 or more");
+			}
+			chunking.size = NumericCast<idx_t>(size);
+		}
+	}
+	if (!chunking.enabled && any_other) {
+		throw BinderException("xmla: chunk_values, chunk_from, chunk_to and chunk_size need chunk_column");
+	}
+	if (chunking.has_values && (!chunking.from.empty() || !chunking.to.empty())) {
+		throw BinderException("xmla: chunk_from and chunk_to apply to discovered values; with chunk_values, "
+							  "list only the values you want");
+	}
+	return chunking;
+}
+
+//! The values to chunk on when the caller gave none: every value the column
+//! has, within the bounds. Sets chunking.values and chunking.kind.
+void DiscoverChunkValues(xmla::Session &session, const std::string &catalog, XmlaChunking &chunking) {
+	std::vector<std::string> found;
+	if (chunking.column.language == xmla::chunking::Language::DAX) {
+		const auto rowset = session.Execute(xmla::chunking::DiscoveryStatement(chunking.column), catalog);
+		chunking.kind = rowset.column_types.empty() ? xmla::chunking::LiteralKind::TEXT
+													: KindForXsd(rowset.column_types[0]);
+		for (const auto &cell : rowset.cells) {
+			if (cell.column == 0) {
+				std::string value = cell.value;
+				if (chunking.kind == xmla::chunking::LiteralKind::DATE && value.size() > 10 && value[10] == 'T') {
+					value[10] = ' ';
+				}
+				found.push_back(value);
+			}
+		}
+	} else {
+		std::map<std::string, std::string> restrictions;
+		restrictions["HIERARCHY_UNIQUE_NAME"] = chunking.column.Reference();
+		const auto rowset = session.Discover("MDSCHEMA_MEMBERS", restrictions, catalog);
+		chunking.kind = xmla::chunking::LiteralKind::TEXT;
+		for (idx_t i = 0; i < rowset.size(); i++) {
+			const auto row = rowset.Row(i);
+			const auto *type = row.Find("MEMBER_TYPE");
+			const auto *member_key = row.Find("MEMBER_KEY");
+			// MEMBER_TYPE 1 is a regular member; 2 is the All member.
+			if (type && *type == "1" && member_key) {
+				found.push_back(*member_key);
+			}
+		}
+	}
+	chunking.values = xmla::chunking::SortAndBound(found, chunking.from, chunking.to);
+	if (chunking.values.empty()) {
+		throw InvalidInputException("xmla: found no values of %s between '%s' and '%s' to chunk on",
+									chunking.column.Reference(), chunking.from, chunking.to);
+	}
 }
 
 //! The DuckDB type for an XSD type name as the server reports it. Anything not
@@ -225,6 +367,7 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 	auto params = ParamsFrom(input);
 	const auto shape = ShapeFrom(input);
 	const auto statement = StringValue::Get(input.inputs[1]);
+	auto chunking = ChunkingFrom(input);
 
 	// The read-only guard runs BEFORE any connection is opened.
 	//
@@ -237,6 +380,10 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 	// the query, not an I/O outcome.
 	try {
 		xmla::envelopes::RejectIfMutating(statement);
+		if (chunking.enabled && xmla::chunking::LanguageOf(statement) != chunking.column.language) {
+			// BuildChunkStatement would say the same after connecting; say it now.
+			xmla::chunking::BuildChunkStatement(statement, chunking.column, chunking.kind, {});
+		}
 	} catch (const xmla::XmlaError &error) {
 		throw BinderException("xmla: %s", error.what());
 	}
@@ -248,7 +395,20 @@ unique_ptr<FunctionData> ExecuteBind(ClientContext &context, TableFunctionBindIn
 		// guard belongs with the envelope, and this layer must not be the only
 		// thing standing between a caller and a writeback. Neither check is
 		// sufficient on its own: grant the account read-only permissions.
-		result->rowset = session->Execute(statement, params.catalog);
+		if (!chunking.enabled) {
+			result->rowset = session->Execute(statement, params.catalog);
+		} else {
+			if (!chunking.has_values) {
+				DiscoverChunkValues(*session, params.catalog, chunking);
+			}
+			xmla::chunking::ChunkRun run;
+			run.reopen = [&context, &params]() { return OpenSession(context, params); };
+			run.before_chunk = [&context]() { context.InterruptCheck(); };
+			run.no_retry_after_seconds = params.timeout_seconds;
+			result->rowset = xmla::chunking::ExecuteChunked(
+				session, statement, params.catalog, chunking.column, chunking.kind,
+				xmla::chunking::GroupValues(chunking.values, chunking.size), run);
+		}
 		session->Close();
 	} catch (const xmla::XmlaError &error) {
 		RethrowXmlaError(error);
@@ -381,7 +541,12 @@ void RegisterXmlaFunctions(ExtensionLoader &loader) {
 		.AddKeywordOnly("catalog", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
 		.AddKeywordOnly("secret", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
 		.AddKeywordOnly("types", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
-		.AddKeywordOnly("names", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		.AddKeywordOnly("names", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
+		.AddKeywordOnly("chunk_column", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
+		.AddKeywordOnly("chunk_values", LogicalType::ANY, Value(LogicalType::SQLNULL))
+		.AddKeywordOnly("chunk_from", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
+		.AddKeywordOnly("chunk_to", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
+		.AddKeywordOnly("chunk_size", LogicalType::BIGINT, Value(LogicalType::BIGINT));
 	loader.RegisterFunction(execute);
 }
 
