@@ -182,3 +182,116 @@ TEST_CASE("rowsets append by column name, and a type widens across them") {
 	REQUIRE_EQ(empty.size(), 1u);
 	REQUIRE_EQ(empty.columns.size(), 1u);
 }
+
+// ---- the chunk loop against a scripted server ----
+
+static const char *kAuth =
+	"<Envelope><Body><AuthenticateResponse "
+	"xmlns=\"http://schemas.microsoft.com/analysisservices/2003/ext\">"
+	"<SspiHandshake>AQID</SspiHandshake></AuthenticateResponse></Body></Envelope>";
+
+static ConnectionTarget Target() {
+	ConnectionTarget t;
+	t.host = "instance.invalid";
+	t.port = 2383;
+	return t;
+}
+
+//! A session whose server answers each Execute with the next of `responses`.
+static std::unique_ptr<Session> Scripted(const std::vector<std::string> &responses) {
+	auto chan = std::make_shared<BytesChannel>();
+	chan->Queue(PlainResponseWire(kAuth, 0));
+	FakeSealProvider server_side(16, 2888);
+	for (const auto &r : responses) {
+		chan->Queue(SealedResponseWire(server_side, r, 0));
+	}
+	std::unique_ptr<Session> session(new Session(Target(), Credential()));
+	session->Open(chan, std::unique_ptr<GssContext>(new FakeGssContext(1, 16, 2888)));
+	return session;
+}
+
+static const char *kFault = "<Envelope><Body><Fault><faultcode>XMLAnalysisError</faultcode>"
+							"<faultstring>The operation was cancelled.</faultstring></Fault></Body></Envelope>";
+
+TEST_CASE("chunks run in order on one session and their rows are combined") {
+	auto session = Scripted({Doc("<row><City>Leeds</City></row>"), Doc(""), Doc("<row><City>York</City></row>")});
+	int before = 0;
+	ChunkRun run;
+	run.before_chunk = [&before]() { before++; };
+	const Rowset rs = ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT,
+									 GroupValues({"a", "b", "c"}, 1), run);
+	REQUIRE_EQ(rs.size(), 2u);
+	REQUIRE_EQ(rs.Row(0).At("City"), std::string("Leeds"));
+	REQUIRE_EQ(rs.Row(1).At("City"), std::string("York"));
+	REQUIRE_EQ(before, 3);
+}
+
+TEST_CASE("a server error on a chunk fails the run, names the chunk, and is not retried") {
+	auto session = Scripted({Doc("<row><City>Leeds</City></row>"), kFault});
+	int reopened = 0;
+	ChunkRun run;
+	run.reopen = [&reopened]() {
+		reopened++;
+		return Scripted({});
+	};
+	try {
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"202601", "202602"}, 1),
+					   run);
+		REQUIRE(false);
+	} catch (const ServerError &e) {
+		REQUIRE(Has(e.what(), "chunk 2 of 2 (202602) failed after "));
+		REQUIRE(Has(e.what(), "The operation was cancelled."));
+	}
+	REQUIRE_EQ(reopened, 0);
+}
+
+TEST_CASE("a dropped connection is retried once on a new session") {
+	// The first server answers chunk 1 and then goes away.
+	auto session = Scripted({Doc("<row><City>Leeds</City></row>")});
+	int reopened = 0;
+	ChunkRun run;
+	run.reopen = [&reopened]() {
+		reopened++;
+		return Scripted({Doc("<row><City>York</City></row>")});
+	};
+	const Rowset rs =
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a", "b"}, 1), run);
+	REQUIRE_EQ(rs.size(), 2u);
+	REQUIRE_EQ(rs.Row(1).At("City"), std::string("York"));
+	REQUIRE_EQ(reopened, 1);
+}
+
+TEST_CASE("a second dropped connection on the same chunk fails the run") {
+	auto session = Scripted({});
+	int reopened = 0;
+	ChunkRun run;
+	run.reopen = [&reopened]() {
+		reopened++;
+		return Scripted({});
+	};
+	try {
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a"}, 1), run);
+		REQUIRE(false);
+	} catch (const ConnectionError &e) {
+		REQUIRE(Has(e.what(), "chunk 1 of 1 (a) failed after "));
+	}
+	REQUIRE_EQ(reopened, 1);
+}
+
+TEST_CASE("before_chunk can cancel the run") {
+	auto session = Scripted({Doc("<row><City>Leeds</City></row>")});
+	ChunkRun run;
+	int calls = 0;
+	run.before_chunk = [&calls]() {
+		if (++calls == 2) {
+			throw std::runtime_error("cancelled");
+		}
+	};
+	bool cancelled = false;
+	try {
+		ExecuteChunked(session, "EVALUATE Shop", "", Dax(), LiteralKind::TEXT, GroupValues({"a", "b"}, 1), run);
+	} catch (const std::runtime_error &e) {
+		cancelled = std::string(e.what()) == "cancelled";
+	}
+	REQUIRE(cancelled);
+}

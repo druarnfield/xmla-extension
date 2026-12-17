@@ -3,6 +3,7 @@
 #include "xmla/errors.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <set>
 
@@ -306,6 +307,30 @@ bool ReadBracketed(const std::string &s, size_t &i, std::string &out) {
 	return false;
 }
 
+//! Rethrow `error` as the same class with `prefix` in front of its message.
+[[noreturn]] void RethrowWithPrefix(const XmlaError &error, const std::string &prefix) {
+	const std::string message = prefix + ": " + error.message();
+	if (dynamic_cast<const AuthorizationError *>(&error)) {
+		throw AuthorizationError(message, error.detail());
+	}
+	if (dynamic_cast<const AuthenticationError *>(&error)) {
+		throw AuthenticationError(message, error.detail());
+	}
+	if (dynamic_cast<const ServerError *>(&error)) {
+		throw ServerError(message, error.detail());
+	}
+	if (dynamic_cast<const ConnectionError *>(&error)) {
+		throw ConnectionError(message, error.detail());
+	}
+	if (dynamic_cast<const NegotiationError *>(&error)) {
+		throw NegotiationError(message, error.detail());
+	}
+	if (dynamic_cast<const ProtocolError *>(&error)) {
+		throw ProtocolError(message, error.detail());
+	}
+	throw XmlaError(message, error.detail());
+}
+
 }  // namespace
 
 std::string ChunkColumn::Reference() const {
@@ -458,6 +483,40 @@ std::string DescribeChunk(size_t index, size_t total, const std::vector<std::str
 		}
 	}
 	return out + ")";
+}
+
+Rowset ExecuteChunked(std::unique_ptr<Session> &session, const std::string &statement, const std::string &catalog,
+					  const ChunkColumn &column, LiteralKind kind,
+					  const std::vector<std::vector<std::string>> &groups, const ChunkRun &run) {
+	Rowset all;
+	for (size_t i = 0; i < groups.size(); i++) {
+		if (run.before_chunk) {
+			run.before_chunk();
+		}
+		const std::string query = BuildChunkStatement(statement, column, kind, groups[i]);
+		bool retried = false;
+		for (;;) {
+			const auto started = std::chrono::steady_clock::now();
+			try {
+				AppendRowset(all, session->Execute(query, catalog));
+				break;
+			} catch (const XmlaError &error) {
+				const double seconds =
+					std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+				const bool dropped = dynamic_cast<const ConnectionError *>(&error) != nullptr;
+				const bool timed_out = run.no_retry_after_seconds > 0 && seconds >= run.no_retry_after_seconds;
+				if (dropped && !retried && !timed_out && run.reopen) {
+					retried = true;
+					session = run.reopen();
+					continue;
+				}
+				char took[48];
+				std::snprintf(took, sizeof(took), " failed after %.0f s", seconds);
+				RethrowWithPrefix(error, DescribeChunk(i, groups.size(), groups[i]) + took);
+			}
+		}
+	}
+	return all;
 }
 
 }  // namespace chunking
