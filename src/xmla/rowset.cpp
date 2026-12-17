@@ -4,6 +4,9 @@
 
 #include <cctype>
 #include <cstddef>
+#include <cstring>
+#include <map>
+#include <set>
 #include <stdexcept>
 
 namespace xmla {
@@ -271,6 +274,88 @@ std::string TextUntilMarkup(const std::string &s, size_t from) {
 	return DecodeEntities(s.substr(from, end - from));
 }
 
+//! The value of one attribute among the attributes s[begin, end) of a tag.
+//!
+//! Walks name="value" pairs in order, so text inside another attribute's value
+//! is never mistaken for a name. `by_local` ignores a namespace prefix on the
+//! attribute. False when absent or when the attributes are malformed.
+bool AttributeIn(const std::string &s, size_t begin, size_t end, const char *name, bool by_local, std::string &out) {
+	const size_t name_len = std::strlen(name);
+	size_t at = begin;
+	while (at < end) {
+		while (at < end && XmlSpace(s[at])) {
+			at++;
+		}
+		const size_t name_start = at;
+		while (at < end && !XmlSpace(s[at]) && s[at] != '=') {
+			at++;
+		}
+		size_t key_start = name_start;
+		const size_t key_end = at;
+		while (at < end && XmlSpace(s[at])) {
+			at++;
+		}
+		if (at >= end || s[at] != '=') {
+			return false;
+		}
+		at++;
+		while (at < end && XmlSpace(s[at])) {
+			at++;
+		}
+		if (at >= end || (s[at] != '"' && s[at] != '\'')) {
+			return false;
+		}
+		const char quote = s[at];
+		const size_t value_start = at + 1;
+		const size_t value_end = s.find(quote, value_start);
+		if (value_end == std::string::npos || value_end >= end) {
+			return false;
+		}
+		if (by_local) {
+			for (size_t i = key_start; i < key_end; i++) {
+				if (s[i] == ':') {
+					key_start = i + 1;
+				}
+			}
+		}
+		if (key_end - key_start == name_len && s.compare(key_start, name_len, name) == 0) {
+			out = DecodeEntities(s.substr(value_start, value_end - value_start));
+			return true;
+		}
+		at = value_end + 1;
+	}
+	return false;
+}
+
+//! "xsd:double" -> "double".
+std::string StripPrefix(const std::string &qname) {
+	const size_t colon = qname.rfind(':');
+	return colon == std::string::npos ? qname : qname.substr(colon + 1);
+}
+
+bool IsSignedInteger(const std::string &t) {
+	return t == "byte" || t == "short" || t == "int" || t == "long";
+}
+
+bool IsNumber(const std::string &t) {
+	return IsSignedInteger(t) || t == "unsignedByte" || t == "unsignedShort" || t == "unsignedInt" ||
+		   t == "unsignedLong" || t == "integer" || t == "double" || t == "float" || t == "decimal";
+}
+
+//! The narrowest type that holds values of both.
+std::string Widen(const std::string &a, const std::string &b) {
+	if (a == b) {
+		return a;
+	}
+	if (IsSignedInteger(a) && IsSignedInteger(b)) {
+		return "long";
+	}
+	if (IsNumber(a) && IsNumber(b)) {
+		return "double";
+	}
+	return "string";
+}
+
 }  // namespace
 
 size_t Rowset::ColumnIndex(const std::string &name) const {
@@ -377,6 +462,50 @@ void RowStreamParser::SetCell(uint32_t column, std::string value) {
 	row_.push_back(std::move(cell));
 }
 
+void RowStreamParser::DeclareColumn(size_t attrs_begin, size_t attrs_end) {
+	std::string name;
+	if (!AttributeIn(buffer_, attrs_begin, attrs_end, "name", false, name) || name.empty()) {
+		return;
+	}
+	// The schema spells a column the way a row's element does, so the same
+	// decoding gives the same name and a row's cells land on this column.
+	const uint32_t column = ColumnFor(DecodeXmlName(name));
+	if (types_.size() <= column) {
+		types_.resize(column + 1);
+	}
+	std::string type;
+	if (AttributeIn(buffer_, attrs_begin, attrs_end, "type", false, type)) {
+		types_[column].declared = StripPrefix(type);
+	}
+}
+
+void RowStreamParser::ObserveType(uint32_t column, size_t attrs_begin, size_t attrs_end) {
+	if (types_.size() <= column) {
+		types_.resize(column + 1);
+	}
+	ColumnType &type = types_[column];
+	if (!type.declared.empty()) {
+		return;
+	}
+	// A cell that names no type in a column the schema left untyped is text as
+	// far as anyone can tell, and one such cell makes the whole column text.
+	std::string seen;
+	if (attrs_begin < attrs_end && AttributeIn(buffer_, attrs_begin, attrs_end, "type", true, seen)) {
+		seen = StripPrefix(seen);
+	} else {
+		seen = "string";
+	}
+	type.observed = type.observed.empty() ? seen : Widen(type.observed, seen);
+}
+
+std::vector<std::string> RowStreamParser::column_types() const {
+	std::vector<std::string> out(columns_.size());
+	for (size_t i = 0; i < out.size() && i < types_.size(); i++) {
+		out[i] = types_[i].declared.empty() ? types_[i].observed : types_[i].declared;
+	}
+	return out;
+}
+
 void RowStreamParser::Compact() {
 	// Everything already consumed, whether or not a row is open.
 	//
@@ -426,6 +555,9 @@ bool RowStreamParser::Next(std::vector<Cell> &out) {
 			if (depth_ > 0) {
 				depth_--;
 			}
+			if (schema_depth_ >= 0 && depth_ <= schema_depth_) {
+				schema_depth_ = -1;
+			}
 			// depth has already been decremented, so a direct child of <row>
 			// closes at row_depth + 1: <row> itself sits AT row_depth.
 			if (!pending_field_.empty() && row_depth_ >= 0 && depth_ == row_depth_ + 1) {
@@ -453,9 +585,28 @@ bool RowStreamParser::Next(std::vector<Cell> &out) {
 			// A self-closing child of <row> is an empty value, which is distinct
 			// from an absent column.
 			if (row_depth_ >= 0 && depth_ == row_depth_ + 1) {
-				SetCell(ColumnFor(DecodeXmlName(local)), std::string());
+				const uint32_t column = ColumnFor(DecodeXmlName(local));
+				ObserveType(column, tag.attrs_begin, tag.attrs_end);
+				SetCell(column, std::string());
+			} else if (schema_depth_ >= 0 && depth_ == schema_depth_ + 2 && local == "element") {
+				DeclareColumn(tag.attrs_begin, tag.attrs_end);
 			}
 			continue;
+		}
+
+		// The schema block that precedes the rows:
+		//   <xsd:complexType name="row"><xsd:sequence><xsd:element name=.. type=../>
+		// It lists every column in the server's order, including one no row has
+		// a value for, and the type of each that has a fixed one.
+		if (row_depth_ < 0) {
+			if (schema_depth_ < 0 && local == "complexType") {
+				std::string name;
+				if (AttributeIn(buffer_, tag.attrs_begin, tag.attrs_end, "name", false, name) && name == "row") {
+					schema_depth_ = depth_;
+				}
+			} else if (schema_depth_ >= 0 && depth_ == schema_depth_ + 2 && local == "element") {
+				DeclareColumn(tag.attrs_begin, tag.attrs_end);
+			}
 		}
 
 		if (local == "row" && row_depth_ < 0) {
@@ -467,6 +618,7 @@ bool RowStreamParser::Next(std::vector<Cell> &out) {
 		if (row_depth_ >= 0 && depth_ == row_depth_ + 1) {
 			pending_field_ = DecodeXmlName(local);
 			pending_from_ = tag.end;
+			ObserveType(ColumnFor(pending_field_), tag.attrs_begin, tag.attrs_end);
 		}
 		depth_++;
 	}
@@ -521,6 +673,138 @@ Rowset ParseRowset(const std::string &text) {
 	// AFTER the rows: a column that is null in every row until the last is not
 	// in the union until that row has been seen.
 	out.columns = parser.columns();
+	out.column_types = parser.column_types();
+	return out;
+}
+
+namespace {
+
+//! Split `[a].[b].[c]` into a, b, c. A `]]` inside brackets is a literal `]`.
+//! False unless the WHOLE name is in that form.
+bool SplitBracketed(const std::string &name, std::vector<std::string> &parts) {
+	parts.clear();
+	size_t at = 0;
+	while (at < name.size()) {
+		if (name[at] != '[') {
+			return false;
+		}
+		at++;
+		std::string part;
+		for (;;) {
+			if (at >= name.size()) {
+				return false;
+			}
+			if (name[at] == ']') {
+				if (at + 1 < name.size() && name[at + 1] == ']') {
+					part.push_back(']');
+					at += 2;
+					continue;
+				}
+				at++;
+				break;
+			}
+			part.push_back(name[at++]);
+		}
+		parts.push_back(part);
+		if (at == name.size()) {
+			return true;
+		}
+		if (name[at] != '.') {
+			return false;
+		}
+		at++;
+	}
+	return false;
+}
+
+std::string LowerAscii(std::string s) {
+	for (auto &c : s) {
+		if (c >= 'A' && c <= 'Z') {
+			c = static_cast<char>(c - 'A' + 'a');
+		}
+	}
+	return s;
+}
+
+}  // namespace
+
+std::vector<std::string> ShortColumnNames(const std::vector<std::string> &full) {
+	std::vector<std::string> shorts(full.size());
+	std::vector<std::string> qualified(full.size());
+	std::vector<std::string> parts;
+	for (size_t i = 0; i < full.size(); i++) {
+		const std::string &name = full[i];
+		shorts[i] = name;
+		qualified[i] = name;
+		std::vector<std::string> lead;
+		std::string tail;
+		if (SplitBracketed(name, parts)) {
+			const size_t n = parts.size();
+			const std::string &last = parts[n - 1];
+			if (n >= 3 && last == "MEMBER_CAPTION") {
+				tail = parts[n - 2];
+				lead.assign(parts.begin(), parts.end() - 2);
+			} else if (n >= 3 && last.compare(0, 7, "MEMBER_") == 0 && last.size() > 7) {
+				tail = parts[n - 2] + "_" + last.substr(7);
+				lead.assign(parts.begin(), parts.end() - 2);
+			} else {
+				tail = last;
+				lead.assign(parts.begin(), parts.end() - 1);
+			}
+		} else {
+			// DAX: Table[Column] or 'My Table'[Column].
+			const size_t open = name.find('[');
+			if (open == std::string::npos || open == 0 || name[name.size() - 1] != ']') {
+				continue;
+			}
+			std::vector<std::string> column;
+			if (!SplitBracketed(name.substr(open), column) || column.size() != 1) {
+				continue;
+			}
+			tail = column[0];
+			std::string table = name.substr(0, open);
+			if (table.size() >= 2 && table[0] == '\'' && table[table.size() - 1] == '\'') {
+				table = table.substr(1, table.size() - 2);
+			}
+			lead.push_back(table);
+		}
+		if (tail.empty()) {
+			continue;
+		}
+		shorts[i] = tail;
+		// Qualified form: the leading segments, minus consecutive repeats - a
+		// tabular model reports [Table].[Column].[Column] - then the tail.
+		std::string q;
+		for (size_t k = 0; k < lead.size(); k++) {
+			const std::string lower = LowerAscii(lead[k]);
+			const bool repeats_next = (k + 1 < lead.size()) ? lower == LowerAscii(lead[k + 1]) : lower == LowerAscii(tail);
+			if (lead[k].empty() || repeats_next) {
+				continue;
+			}
+			q += lead[k];
+			q += "_";
+		}
+		qualified[i] = q + tail;
+	}
+
+	// Collisions, without case: qualify every member of a colliding group.
+	std::map<std::string, int> count;
+	for (const auto &name : shorts) {
+		count[LowerAscii(name)]++;
+	}
+	std::vector<std::string> out(full.size());
+	for (size_t i = 0; i < full.size(); i++) {
+		out[i] = count[LowerAscii(shorts[i])] > 1 ? qualified[i] : shorts[i];
+	}
+	// Whatever still collides gets a number; the first keeps its name.
+	std::set<std::string> taken;
+	for (size_t i = 0; i < out.size(); i++) {
+		std::string candidate = out[i];
+		for (int n = 2; !taken.insert(LowerAscii(candidate)).second; n++) {
+			candidate = out[i] + "_" + std::to_string(n);
+		}
+		out[i] = candidate;
+	}
 	return out;
 }
 

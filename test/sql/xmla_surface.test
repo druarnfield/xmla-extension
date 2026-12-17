@@ -95,6 +95,17 @@ SELECT * FROM xmla_discover('host=example.invalid', 'DBSCHEMA_CATALOGS', catalg 
 ----
 Invalid named parameter
 
+# types and names are checked at bind, before any connection is attempted.
+statement error
+SELECT * FROM xmla_execute('host=example.invalid', 'EVALUATE x', types := 'guess');
+----
+types must be 'text' or 'server'
+
+statement error
+SELECT * FROM xmla_discover('host=example.invalid', 'DBSCHEMA_CATALOGS', names := 'tiny');
+----
+names must be 'full' or 'short'
+
 # A port outside range is refused, not silently truncated: atoi would turn 65538
 # into port 2.
 statement error

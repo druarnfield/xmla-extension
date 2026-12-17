@@ -42,7 +42,7 @@ TEST_CASE("a self-closing column is an empty value, not an absent one") {
 	REQUIRE(!rs.Row(0).Has("DESCRIPTION"));
 }
 
-TEST_CASE("columns are the union across rows, in first-seen order") {
+TEST_CASE("with no schema block, columns are the union across rows, in first-seen order") {
 	const Rowset rs = ParseRowset(kDiscoverResponse);
 	REQUIRE_EQ(rs.columns.size(), 3u);
 	REQUIRE_EQ(rs.columns[0], std::string("CATALOG_NAME"));
@@ -564,4 +564,132 @@ TEST_CASE("the shape of a response keeps names and attributes and drops every va
 TEST_CASE("the shape of a response with no row says so, and <rowset is not a row") {
 	const std::string shape = DescribeResponseShape("<root><rowset/><other>text</other></root>");
 	REQUIRE(shape.find("[no row in this response]") != std::string::npos);
+}
+
+static const char *kTypedResponse = R"(<root xmlns="urn:schemas-microsoft-com:xml-analysis:rowset"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+ <xsd:schema xmlns:sql="urn:schemas-microsoft-com:xml-sql" elementFormDefault="qualified">
+  <xsd:element name="root"><xsd:complexType><xsd:sequence minOccurs="0" maxOccurs="unbounded">
+   <xsd:element name="row" type="row"/></xsd:sequence></xsd:complexType></xsd:element>
+  <xsd:simpleType name="uuid"><xsd:restriction base="xsd:string"/></xsd:simpleType>
+  <xsd:complexType name="row"><xsd:sequence>
+   <xsd:element sql:field="[Shop].[City].[City].[MEMBER_CAPTION]" name="_x005B_Shop_x005D_._x005B_City_x005D_._x005B_City_x005D_._x005B_MEMBER_CAPTION_x005D_" type="xsd:string" minOccurs="0"/>
+   <xsd:element sql:field="[Shop].[Opened].[Opened].[MEMBER_CAPTION]" name="_x005B_Shop_x005D_._x005B_Opened_x005D_._x005B_Opened_x005D_._x005B_MEMBER_CAPTION_x005D_" type="xsd:string" minOccurs="0"/>
+   <xsd:element sql:field="[Measures].[Units]" name="_x005B_Measures_x005D_._x005B_Units_x005D_" minOccurs="0"/>
+   <xsd:element sql:field="[Measures].[Ratio]" name="_x005B_Measures_x005D_._x005B_Ratio_x005D_" minOccurs="0"/>
+   <xsd:element sql:field="[Measures].[Label]" name="_x005B_Measures_x005D_._x005B_Label_x005D_" minOccurs="0"/>
+  </xsd:sequence></xsd:complexType>
+ </xsd:schema>
+ <row><_x005B_Shop_x005D_._x005B_City_x005D_._x005B_City_x005D_._x005B_MEMBER_CAPTION_x005D_>Leeds</_x005B_Shop_x005D_._x005B_City_x005D_._x005B_City_x005D_._x005B_MEMBER_CAPTION_x005D_><_x005B_Measures_x005D_._x005B_Units_x005D_ xsi:type="xsd:int">4</_x005B_Measures_x005D_._x005B_Units_x005D_><_x005B_Measures_x005D_._x005B_Ratio_x005D_ xsi:type="xsd:int">1</_x005B_Measures_x005D_._x005B_Ratio_x005D_><_x005B_Measures_x005D_._x005B_Label_x005D_ xsi:type="xsd:double">2.5</_x005B_Measures_x005D_._x005B_Label_x005D_></row>
+ <row><_x005B_Measures_x005D_._x005B_Units_x005D_ xsi:type="xsd:long">5000000000</_x005B_Measures_x005D_._x005B_Units_x005D_><_x005B_Measures_x005D_._x005B_Ratio_x005D_ xsi:type="xsd:double">2.5E-1</_x005B_Measures_x005D_._x005B_Ratio_x005D_><_x005B_Measures_x005D_._x005B_Label_x005D_ xsi:type="xsd:string">n/a</_x005B_Measures_x005D_._x005B_Label_x005D_><Extra>x</Extra></row>
+</root>)";
+
+TEST_CASE("the schema block gives the columns, in its order, before any row") {
+	const Rowset rs = ParseRowset(kTypedResponse);
+	REQUIRE_EQ(rs.size(), 2u);
+	REQUIRE_EQ(rs.columns.size(), 6u);
+	REQUIRE_EQ(rs.columns[0], std::string("[Shop].[City].[City].[MEMBER_CAPTION]"));
+	// Declared, and no row has a value for it: still a column, still second.
+	REQUIRE_EQ(rs.columns[1], std::string("[Shop].[Opened].[Opened].[MEMBER_CAPTION]"));
+	REQUIRE_EQ(rs.columns[2], std::string("[Measures].[Units]"));
+	// Not in the schema: appended when first seen.
+	REQUIRE_EQ(rs.columns[5], std::string("Extra"));
+	REQUIRE_EQ(rs.Row(0).At("[Measures].[Units]"), std::string("4"));
+	REQUIRE(!rs.Row(0).Has("[Shop].[Opened].[Opened].[MEMBER_CAPTION]"));
+}
+
+TEST_CASE("a column's type is the declared one, else what its cells say") {
+	const Rowset rs = ParseRowset(kTypedResponse);
+	REQUIRE_EQ(rs.column_types.size(), 6u);
+	REQUIRE_EQ(rs.column_types[0], std::string("string"));
+	REQUIRE_EQ(rs.column_types[1], std::string("string"));
+	REQUIRE_EQ(rs.column_types[2], std::string("long"));    // int then long
+	REQUIRE_EQ(rs.column_types[3], std::string("double"));  // int then double
+	REQUIRE_EQ(rs.column_types[4], std::string("string"));  // double then string
+	REQUIRE_EQ(rs.column_types[5], std::string("string"));  // untyped cell, undeclared column
+}
+
+TEST_CASE("types and schema order survive EVERY split of the document") {
+	const std::string doc = kTypedResponse;
+	const Rowset whole = ParseRowset(doc);
+	for (size_t split = 1; split < doc.size(); split++) {
+		RowStreamParser parser;
+		std::vector<Cell> row;
+		size_t rows = 0;
+		parser.Append(doc.data(), split);
+		while (parser.Next(row)) {
+			rows++;
+		}
+		parser.Append(doc.data() + split, doc.size() - split);
+		parser.Finish();
+		while (parser.Next(row)) {
+			rows++;
+		}
+		REQUIRE_EQ(rows, whole.size());
+		REQUIRE(parser.columns() == whole.columns);
+		REQUIRE(parser.column_types() == whole.column_types);
+	}
+}
+
+TEST_CASE("a response with no schema block has no types to report but its cells'") {
+	const Rowset rs = ParseRowset(kDiscoverResponse);
+	REQUIRE_EQ(rs.column_types.size(), 3u);
+	REQUIRE_EQ(rs.column_types[0], std::string("string"));
+}
+
+TEST_CASE("an element declaration outside the row type is not a column") {
+	const Rowset rs = ParseRowset(R"(<root><xsd:schema>
+	  <xsd:complexType name="other"><xsd:sequence><xsd:element name="Nope" type="xsd:int"/></xsd:sequence></xsd:complexType>
+	  <xsd:complexType name="row"><xsd:sequence><xsd:element name="A" type="xsd:unsignedInt"/>
+	    <xsd:element name="Nested"><xsd:complexType><xsd:sequence><xsd:element name="Inner" type="xsd:int"/></xsd:sequence></xsd:complexType></xsd:element>
+	  </xsd:sequence></xsd:complexType></xsd:schema><row><A>1</A></row></root>)");
+	REQUIRE_EQ(rs.columns.size(), 2u);
+	REQUIRE_EQ(rs.columns[0], std::string("A"));
+	REQUIRE_EQ(rs.columns[1], std::string("Nested"));
+	REQUIRE_EQ(rs.column_types[0], std::string("unsignedInt"));
+	REQUIRE_EQ(rs.column_types[1], std::string(""));
+}
+
+TEST_CASE("short names: level captions, measures and DAX columns") {
+	const std::vector<std::string> out = ShortColumnNames({
+		"[Shop].[City].[City].[MEMBER_CAPTION]",
+		"[Shop].[City].[City].[MEMBER_UNIQUE_NAME]",
+		"[Measures].[Units Sold]",
+		"Shop[Postcode]",
+		"'Order Lines'[Qty]",
+		"[Total]",
+		"CATALOG_NAME",
+		"[Odd]]Name]",
+	});
+	REQUIRE_EQ(out[0], std::string("City"));
+	REQUIRE_EQ(out[1], std::string("City_UNIQUE_NAME"));
+	REQUIRE_EQ(out[2], std::string("Units Sold"));
+	REQUIRE_EQ(out[3], std::string("Postcode"));
+	REQUIRE_EQ(out[4], std::string("Qty"));
+	REQUIRE_EQ(out[5], std::string("Total"));
+	REQUIRE_EQ(out[6], std::string("CATALOG_NAME"));
+	REQUIRE_EQ(out[7], std::string("Odd]Name"));
+}
+
+TEST_CASE("short names that collide are qualified, then numbered") {
+	const std::vector<std::string> out = ShortColumnNames({
+		"[Shop].[Name].[Name].[MEMBER_CAPTION]",
+		"[Staff].[Name].[Name].[MEMBER_CAPTION]",
+		"[Measures].[NAME]",
+		"Shop[Code]",
+		"Depot[Code]",
+		"[Dup]",
+		"[Dup]",
+		"[Cal].[Fiscal].[Year].[MEMBER_CAPTION]",
+		"[Cal].[Plain].[Year].[MEMBER_CAPTION]",
+	});
+	REQUIRE_EQ(out[0], std::string("Shop_Name"));
+	REQUIRE_EQ(out[1], std::string("Staff_Name"));
+	REQUIRE_EQ(out[2], std::string("Measures_NAME"));
+	REQUIRE_EQ(out[3], std::string("Shop_Code"));
+	REQUIRE_EQ(out[4], std::string("Depot_Code"));
+	REQUIRE_EQ(out[5], std::string("Dup"));
+	REQUIRE_EQ(out[6], std::string("Dup_2"));
+	REQUIRE_EQ(out[7], std::string("Cal_Fiscal_Year"));
+	REQUIRE_EQ(out[8], std::string("Cal_Plain_Year"));
 }

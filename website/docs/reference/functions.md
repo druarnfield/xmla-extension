@@ -53,7 +53,8 @@ account cannot call them.
 ## `xmla_execute`
 
 ```sql
-xmla_execute(connection, statement [, catalog := ...] [, secret := ...])
+xmla_execute(connection, statement [, catalog := ...] [, secret := ...]
+             [, types := 'text' | 'server'] [, names := 'full' | 'short'])
 ```
 
 Sends a read-only analytic statement — DAX for a tabular model, MDX for a cube —
@@ -70,6 +71,54 @@ first significant keyword is not `SELECT`, `EVALUATE`, `WITH`, `DEFINE` or `VAR`
 is refused as a binder error, and so is a statement batch — a separator followed
 by more text is refused even when the first keyword is a query keyword, because
 SSMS sends semicolon-separated MDX as a single `Execute`.
+
+### Column types and names
+
+By default every column is `VARCHAR` and is named exactly as the server names
+it. Two optional parameters change that. `xmla_discover` takes them too.
+
+`types := 'server'` gives each column the type the response itself reports: the
+type declared in the response's schema block, or, for a column the schema leaves
+untyped (an MDX measure), the `xsi:type` its values carry. Nothing is guessed
+from the values. A column the server calls a string stays `VARCHAR`, even if it
+holds only digits.
+
+| Server type | DuckDB type |
+|---|---|
+| `boolean` | `BOOLEAN` |
+| `byte`, `short`, `int`, `long` | `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT` |
+| `unsignedByte` ... `unsignedLong` | `UTINYINT` ... `UBIGINT` |
+| `integer` | `HUGEINT` |
+| `double`, `float` | `DOUBLE`, `FLOAT` |
+| `decimal` | `DECIMAL(38,10)` |
+| `dateTime`, `date`, `time` | `TIMESTAMP`, `DATE`, `TIME` |
+| `uuid` | `UUID` |
+| anything else, or none | `VARCHAR` |
+
+When the values of an untyped column disagree, integers widen to `BIGINT`, mixed
+numbers to `DOUBLE`, and anything else falls back to `VARCHAR`. A value that
+does not convert to its column's type is an error that names the column.
+
+`names := 'short'` shortens the names:
+
+| Server name | Short name |
+|---|---|
+| `[Dim].[Hierarchy].[Level].[MEMBER_CAPTION]` | `Level` |
+| `[Dim].[Hierarchy].[Level].[MEMBER_UNIQUE_NAME]` | `Level_UNIQUE_NAME` |
+| `[Measures].[Name]` | `Name` |
+| `Table[Column]` | `Column` |
+
+Short names that would collide are qualified with what was in front
+(`Dim_Level`, `Table_Column`), then numbered (`Name_2`) if still not unique.
+
+```sql
+SELECT * FROM xmla_execute('secret=ssas', 'EVALUATE TOPN(10, Sales)',
+                           catalog := 'My Model',
+                           types := 'server', names := 'short');
+```
+
+Columns come back in the order the server declares them, and a column no row has
+a value for is still present (all `NULL`).
 
 ## `ATTACH`
 

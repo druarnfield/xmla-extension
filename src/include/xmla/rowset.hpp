@@ -27,9 +27,16 @@ struct Cell {
 };
 
 struct Rowset {
-	//! Column names in first-seen order. XMLA omits null columns from a row, so
-	//! the union across rows is the schema and no single row need carry it.
+	//! Column names. When the response carries a schema block the columns it
+	//! declares come first, in the server's order, whether or not any row has a
+	//! value for them; anything else follows in first-seen order. XMLA omits null
+	//! columns from a row, so no single row need carry the full list.
 	std::vector<std::string> columns;
+
+	//! One entry per column: the XSD type the server gave it, without a prefix
+	//! ("string", "double", "long", "dateTime" ...), or empty when it gave none.
+	//! See RowStreamParser::column_types.
+	std::vector<std::string> column_types;
 
 	//! Every present value, in row-major order, each tagged with its column.
 	//!
@@ -149,6 +156,15 @@ public:
 		return columns_;
 	}
 
+	//! The XSD type of each column so far, parallel to columns().
+	//!
+	//! A type DECLARED in the response's schema block wins. A column the schema
+	//! leaves untyped - an MDX measure - takes the xsi:type its cells carry; when
+	//! cells disagree the type widens (integers to "long", numbers to "double")
+	//! and anything else falls back to "string". Empty means the server said
+	//! nothing at all. Like columns(), this is only final after the last row.
+	std::vector<std::string> column_types() const;
+
 	//! Bytes the parser is still holding.
 	//!
 	//! What it RETAINS, not what it has yet to look at — the two differ, and the
@@ -166,6 +182,13 @@ private:
 	uint32_t ColumnFor(const std::string &name);
 	void SetCell(uint32_t column, std::string value);
 	void Compact();
+	void DeclareColumn(size_t attrs_begin, size_t attrs_end);
+	void ObserveType(uint32_t column, size_t attrs_begin, size_t attrs_end);
+
+	struct ColumnType {
+		std::string declared;
+		std::string observed;
+	};
 
 	std::string buffer_;
 	size_t pos_ = 0;
@@ -174,12 +197,27 @@ private:
 	// Scanner state, carried across Append/Next calls.
 	int depth_ = 0;
 	int row_depth_ = -1;
+	// Depth of the open <complexType name="row"> of the schema block, or -1.
+	int schema_depth_ = -1;
 	std::string pending_field_;
 	size_t pending_from_ = 0;
 
 	std::vector<std::string> columns_;
+	std::vector<ColumnType> types_;
 	std::vector<Cell> row_;
 };
+
+//! Short, readable names for a result's columns.
+//!
+//! A flattened MDX result names a column `[Dim].[Hierarchy].[Level].[MEMBER_CAPTION]`
+//! and a measure `[Measures].[Name]`; DAX names one `Table[Column]`. This returns
+//! `Level`, `Name` and `Column`. Another member property keeps its name as a
+//! suffix (`Level_UNIQUE_NAME`). Names that would collide - compared without
+//! case, as SQL identifiers are - are qualified with the segments in front
+//! (`Dim_Level`, `Table_Column`), and a number is appended if that is still not
+//! enough. A name in none of these shapes is returned unchanged. Pure: names
+//! in, names out, same length and order.
+std::vector<std::string> ShortColumnNames(const std::vector<std::string> &full);
 
 //! Map the column names a response actually carries onto the columns a caller
 //! asked for.
